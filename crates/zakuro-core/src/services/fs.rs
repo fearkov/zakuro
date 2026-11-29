@@ -790,15 +790,20 @@ fn file_command(
             buffer.set(&mut system.memory, 3, (size << 4) | 0xC);
             buffer.set(&mut system.memory, 4, dest);
             // the thread waits as long as the console would take, after the reads the medium is still busy w/
-            let medium = match &backing {
-                Some(FileBacking::Host(_)) => 1,
-                _ => 0,
-            };
-            let tick = system.cpu.cycles;
-            let busy = &mut system.services.fs.busy_until[medium];
-            *busy = (*busy).max(tick) + nanos_to_ticks(read_delay(read));
-            let wait = *busy - tick;
-            system.kernel.sleep_current(wait, tick);
+            let delay_ns = read_delay(read, system.config.read_speed);
+            if delay_ns > 0 {
+                let medium = match &backing {
+                    Some(FileBacking::Host(_)) => 1,
+                    _ => 0,
+                };
+                let tick = system.cpu.cycles;
+                let busy = &mut system.services.fs.busy_until[medium];
+                *busy = (*busy).max(tick) + nanos_to_ticks(delay_ns);
+                let wait = *busy - tick;
+                if wait > 0 {
+                    system.kernel.sleep_current(wait, tick);
+                }
+            }
             true
         }
         // write(offset u64, size, flags, <mapped buffer>)
@@ -1134,8 +1139,13 @@ fn open_sd_title(system: &mut System, title_id: u64, content_index: u16, kind: u
 /// how long reading length bytes takes on the console, in nanos, the numbers Citra measured reading a game card on an Old 3DS
 /// titles loading on a worker thread count on their other threads getting ahead meanwhile,
 /// Animal Crossing runs out of memory when a load is done b4 it asks
-fn read_delay(length: u32) -> u64 {
-    (u64::from(length) * 94 + 582_778).max(663_124)
+fn read_delay(length: u32, speed: crate::ReadSpeed) -> u64 {
+    let console_ns = (u64::from(length) * 94 + 582_778).max(663_124);
+    match speed {
+        crate::ReadSpeed::Console => console_ns,
+        crate::ReadSpeed::Fast => console_ns / 10,
+        crate::ReadSpeed::Instant => 0,
+    }
 }
 
 fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u32) -> u32 {

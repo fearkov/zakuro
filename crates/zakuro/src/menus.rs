@@ -12,7 +12,7 @@ use crate::library::{Game, Library, ICON_SIZE};
 use crate::recompile::{Job, Stage, Wanted};
 use crate::gamepad::button_name;
 use crate::settings::{
-    game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
+    game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, ReadSpeed, Renderer, Screens, Settings, Stereo3d, TopShape,
 };
 
 /// what the user asked for
@@ -744,6 +744,7 @@ impl Menus {
                 ui.separator();
                 ui.heading("Emulation");
                 language(ui, &mut settings.language);
+                read_speed(ui, &mut settings.read_speed);
                 egui::ComboBox::from_label("Cameras").selected_text(settings.camera.name()).show_ui(ui, |ui| {
                     for source in CameraSource::ALL {
                         ui.selectable_value(&mut settings.camera, source, source.name());
@@ -890,6 +891,7 @@ impl Menus {
                 ui.separator();
                 ui.heading("Emulation");
                 own(ui, &mut game.language, &general.language, language);
+                own(ui, &mut game.read_speed, &general.read_speed, read_speed);
                 own(ui, &mut game.recompiled, &general.recompiled, code);
                 ui.separator();
                 ui.label(RichText::new("Where the 3D is drawn, its resolution, the texture packs, the language and what runs the code change the next time the game starts, or with Reset.").weak());
@@ -1115,6 +1117,18 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
         })
         .response
         .on_hover_text("The console's system language, which titles pick their localised text and files by. It changes with the next game started, or Reset.");
+}
+
+fn read_speed(ui: &mut egui::Ui, value: &mut ReadSpeed) {
+    egui::ComboBox::from_label("Card read speed")
+        .selected_text(value.name())
+        .show_ui(ui, |ui| {
+            for speed in ReadSpeed::ALL {
+                ui.selectable_value(value, speed, speed.name());
+            }
+        })
+        .response
+        .on_hover_text("How fast game card and SD reads finish. Faster loading speeds up many games, though a few (like Animal Crossing) rely on console timing and may crash if reads finish too quickly.");
 }
 
 /// what runs the game's code

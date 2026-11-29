@@ -33,6 +33,18 @@ use memory::{Memory, MemoryState, Permission};
 use services::hid::InputState;
 use services::ServiceState;
 
+/// how fast game card and SD reads finish
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadSpeed {
+    /// game card timing as on the console, the safe choice for titles whose threads race a load
+    #[default]
+    Console,
+    /// 10x faster than the console while still yielding the reading thread
+    Fast,
+    /// no read delay at all
+    Instant,
+}
+
 /// console settings the frontend can change
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -79,6 +91,8 @@ pub struct Config {
     pub wireless_reboot: Option<[u8; 16]>,
     /// the interpreter skips to the next event past loops that change nothing, see idle
     pub skip_idle_loops: bool,
+    /// how fast game card and SD reads finish
+    pub read_speed: ReadSpeed,
 }
 
 impl Default for Config {
@@ -107,6 +121,7 @@ impl Default for Config {
             dlp_child: None,
             wireless_reboot: None,
             skip_idle_loops: true,
+            read_speed: ReadSpeed::Console,
         }
     }
 }
