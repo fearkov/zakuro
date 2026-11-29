@@ -655,6 +655,7 @@ impl App {
             username: self.nickname(),
             console_id: settings.console_id,
             slider_3d: settings.slider_3d(),
+            read_speed: settings.read_speed.read_speed(),
             ..Config::default()
         }
     }
@@ -979,6 +980,7 @@ impl App {
             if game.system.config.slider_3d != slider {
                 game.system.set_slider_3d(slider);
             }
+            game.system.config.read_speed = self.active.read_speed.read_speed();
         }
         self.apply_camera();
         self.apply_microphone();
