@@ -129,6 +129,36 @@ impl Filter {
     }
 }
 
+/// how fast game card and SD reads finish
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadSpeed {
+    #[default]
+    Console,
+    Fast,
+    Instant,
+}
+
+impl ReadSpeed {
+    pub const ALL: [ReadSpeed; 3] = [ReadSpeed::Console, ReadSpeed::Fast, ReadSpeed::Instant];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ReadSpeed::Console => "Console",
+            ReadSpeed::Fast => "Fast",
+            ReadSpeed::Instant => "Instant",
+        }
+    }
+
+    pub fn read_speed(self) -> zakuro_core::ReadSpeed {
+        match self {
+            ReadSpeed::Console => zakuro_core::ReadSpeed::Console,
+            ReadSpeed::Fast => zakuro_core::ReadSpeed::Fast,
+            ReadSpeed::Instant => zakuro_core::ReadSpeed::Instant,
+        }
+    }
+}
+
 /// the top screen's shape
 /// a game draws into 400x240 whatever this is,
 /// so anything but the console's own only looks right w/ a widescreen code on,
@@ -518,6 +548,8 @@ pub struct GameSettings {
     pub depth_3d: Option<u32>,
     #[serde(deserialize_with = "or_default")]
     pub language: Option<Language>,
+    #[serde(deserialize_with = "or_default")]
+    pub read_speed: Option<ReadSpeed>,
     pub recompiled: Option<bool>,
 }
 
@@ -529,6 +561,9 @@ pub struct Settings {
     /// the console's system language, titles pick their localized text and files by it
     #[serde(deserialize_with = "or_default")]
     pub language: Language,
+    /// how fast game card and SD reads finish
+    #[serde(deserialize_with = "or_default")]
+    pub read_speed: ReadSpeed,
     #[serde(deserialize_with = "or_default")]
     pub renderer: Renderer,
     /// draw the 3D on the GPU instead of in software
@@ -598,6 +633,7 @@ impl Default for Settings {
         Settings {
             games: None,
             language: Language::English,
+            read_speed: ReadSpeed::Console,
             renderer: Renderer::Vulkan,
             hardware_rasterizer: true,
             resolution: 3,
@@ -661,6 +697,7 @@ impl GameSettings {
         settings.stereo = self.stereo.unwrap_or(settings.stereo);
         settings.depth_3d = self.depth_3d.unwrap_or(settings.depth_3d);
         settings.language = self.language.unwrap_or(settings.language);
+        settings.read_speed = self.read_speed.unwrap_or(settings.read_speed);
         settings.recompiled = self.recompiled.unwrap_or(settings.recompiled);
     }
 }
