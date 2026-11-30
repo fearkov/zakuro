@@ -1259,7 +1259,12 @@ fn fixed_geometry_stage(
     let plan = VertexPlan::new(map, registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK]);
     let mut unit = unit.clone();
     unit.prepare();
+    // b15 is clear for a draw's first invocation and set after each one; the
+    // registers and the emitter's vertices last the whole draw, so a strip
+    // can join one invocation's vertices to the next's (a bow's shot trail)
+    unit.bool_uniforms &= !(1 << 15);
     let mut state = shader::ShaderState::new();
+    let mut emitter = shader::Emitter::default();
     let mut vertices = Vec::new();
     let mut received = 0;
     for outputs in vertex_outputs {
@@ -1270,10 +1275,9 @@ fn fixed_geometry_stage(
             continue;
         }
         received = 0;
-        let mut emitter = shader::Emitter::default();
-        shader::run_geometry(&unit, &mut state, &mut emitter);
+        shader::continue_geometry(&unit, &mut state, &mut emitter);
         unit.bool_uniforms |= 1 << 15;
-        for triangle in emitter.triangles {
+        for triangle in emitter.triangles.drain(..) {
             for outputs in triangle {
                 vertices.push(plan.vertex(&outputs));
             }

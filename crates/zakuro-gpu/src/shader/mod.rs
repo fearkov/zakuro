@@ -408,6 +408,11 @@ impl ShaderState {
     fn reset(&mut self) {
         self.output = [ZERO; OUTPUT_REGISTERS];
         self.temp = [TEMP_START; TEMP_REGISTERS];
+        self.restart();
+    }
+
+    /// what a new run starts without, keeping the temporaries and outputs
+    fn restart(&mut self) {
         self.address = [0; 3];
         self.condition = [false; 2];
         self.blocks.clear();
@@ -752,8 +757,24 @@ pub fn run_geometry(unit: &ShaderUnit, state: &mut ShaderState, emitter: &mut Em
     }
 }
 
-fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut emitter: Option<&mut Emitter>) {
+/// runs a fixed-primitive geometry shader's next invocation in a draw: the
+/// temporaries, outputs and emitter's vertices carry over from the last one,
+/// as on the hardware, so a shader told by b15 that it isn't the first can
+/// finish a strip with the vertices the last invocation left
+pub fn continue_geometry(unit: &ShaderUnit, state: &mut ShaderState, emitter: &mut Emitter) {
+    state.restart();
+    match &unit.decoded {
+        Some(program) => execute_kept(unit, program, state, Some(emitter)),
+        None => execute_kept(unit, &Program::decode(unit), state, Some(emitter)),
+    }
+}
+
+fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, emitter: Option<&mut Emitter>) {
     state.reset();
+    execute_kept(unit, program, state, emitter);
+}
+
+fn execute_kept(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut emitter: Option<&mut Emitter>) {
     // debugging aid, `RUST_LOG=zakuro_gpu::shader::nan=trace` reports the first instruction of each run whose
     // result is NaN, w/ its operands
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
