@@ -1180,6 +1180,9 @@ fn geometry_stage(
     vertex_outputs: impl Iterator<Item = [Vec4; 16]>,
 ) -> Vec<Vertex> {
     let mode = registers[REG_GS_CONFIG] & 0xFF;
+    if mode == 2 {
+        return fixed_geometry_stage(registers, unit, map, vertex_outputs);
+    }
     if mode != 0 {
         log::warn!("geometry shader mode {mode} is not implemented");
         return Vec::new();
@@ -1230,6 +1233,49 @@ fn geometry_stage(
         for triangle in triangles {
             for outputs in triangle {
                 vertices.push(plan.vertex(outputs));
+            }
+        }
+    }
+    vertices
+}
+
+/// fixed primitives (mode 2) get their vertices in float uniforms, not input registers, each full group runs the shader once
+fn fixed_geometry_stage(
+    registers: &[u32],
+    unit: &ShaderUnit,
+    map: &OutputMap,
+    vertex_outputs: impl Iterator<Item = [Vec4; 16]>,
+) -> Vec<Vertex> {
+    let config = registers[REG_GS_CONFIG];
+    let count = (((config >> 8) & 0xF) + 1) as usize;
+    let stride = (((config >> 12) & 0xF) + 1) as usize;
+    let start = ((config >> 16) & 0xFF) as usize;
+    let per_vertex = ((registers[REG_VS_OUTPUT_TOTAL] & 0xF) + 1) as usize;
+    if stride != per_vertex || start + count * stride > shader::FLOAT_UNIFORMS {
+        log::warn!("invalid fixed geometry shader configuration 0x{config:08X}");
+        return Vec::new();
+    }
+
+    let plan = VertexPlan::new(map, registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK]);
+    let mut unit = unit.clone();
+    unit.prepare();
+    let mut state = shader::ShaderState::new();
+    let mut vertices = Vec::new();
+    let mut received = 0;
+    for outputs in vertex_outputs {
+        let offset = start + received * stride;
+        unit.float_uniforms[offset..offset + stride].copy_from_slice(&outputs[..stride]);
+        received += 1;
+        if received != count {
+            continue;
+        }
+        received = 0;
+        let mut emitter = shader::Emitter::default();
+        shader::run_geometry(&unit, &mut state, &mut emitter);
+        unit.bool_uniforms |= 1 << 15;
+        for triangle in emitter.triangles {
+            for outputs in triangle {
+                vertices.push(plan.vertex(&outputs));
             }
         }
     }
