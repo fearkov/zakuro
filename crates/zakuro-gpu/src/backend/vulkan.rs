@@ -92,6 +92,9 @@ pub struct VulkanPresenter {
     extent: vk::Extent2D,
     image_views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
+    /// signaled once an image's picture is drawn, for its present to wait on, one per image and not per frame,
+    /// a frame's fence says nothing about the present that waited, only getting the image again does
+    render_finished: Vec<vk::Semaphore>,
 
     render_pass: vk::RenderPass,
     descriptor_layout: vk::DescriptorSetLayout,
@@ -114,7 +117,6 @@ pub struct VulkanPresenter {
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
     image_available: Vec<vk::Semaphore>,
-    render_finished: Vec<vk::Semaphore>,
     in_flight: Vec<vk::Fence>,
     frame: usize,
 
@@ -315,15 +317,10 @@ impl VulkanPresenter {
         .map_err(vk_fail("allocating command buffers"))?;
 
         let mut image_available = Vec::with_capacity(FRAMES_IN_FLIGHT);
-        let mut render_finished = Vec::with_capacity(FRAMES_IN_FLIGHT);
         let mut in_flight = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
             let semaphore_info = vk::SemaphoreCreateInfo::default();
             image_available.push(
-                unsafe { device.create_semaphore(&semaphore_info, None) }
-                    .map_err(vk_fail("creating a semaphore"))?,
-            );
-            render_finished.push(
                 unsafe { device.create_semaphore(&semaphore_info, None) }
                     .map_err(vk_fail("creating a semaphore"))?,
             );
@@ -389,6 +386,7 @@ impl VulkanPresenter {
             },
             image_views: Vec::new(),
             framebuffers: Vec::new(),
+            render_finished: Vec::new(),
             render_pass,
             descriptor_layout,
             descriptor_pool,
@@ -405,7 +403,6 @@ impl VulkanPresenter {
             command_pool,
             command_buffers,
             image_available,
-            render_finished,
             in_flight,
             frame: 0,
             screens,
@@ -550,9 +547,12 @@ impl VulkanPresenter {
                 )
             }
             .map_err(vk_fail("creating a framebuffer"))?;
+            let finished = unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                .map_err(vk_fail("creating a semaphore"))?;
 
             self.image_views.push(view);
             self.framebuffers.push(framebuffer);
+            self.render_finished.push(finished);
         }
 
         self.stale = false;
@@ -566,6 +566,9 @@ impl VulkanPresenter {
             }
             for view in self.image_views.drain(..) {
                 self.device.destroy_image_view(view, None);
+            }
+            for semaphore in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
             }
         }
     }
@@ -662,9 +665,9 @@ impl VulkanPresenter {
 
     /// shows the panel's picture drawn this frame
     #[cfg(drm_lease)]
-    fn present_panel(&mut self, image_index: Option<u32>, frame: usize) {
+    fn present_panel(&mut self, image_index: Option<u32>) {
         let (Some(index), Some(panel)) = (image_index, self.second.panel()) else { return };
-        let wait = [panel.finished(frame)];
+        let wait = [panel.finished(index)];
         let swapchains = [panel.swapchain()];
         let indices = [index];
         let present = vk::PresentInfoKHR::default().wait_semaphores(&wait).swapchains(&swapchains).image_indices(&indices);
@@ -1002,11 +1005,11 @@ impl Presenter for VulkanPresenter {
         #[cfg_attr(not(drm_lease), allow(unused_mut))]
         let mut wait = vec![self.image_available[frame]];
         #[cfg_attr(not(drm_lease), allow(unused_mut))]
-        let mut signal = vec![self.render_finished[frame]];
+        let mut signal = vec![self.render_finished[image_index as usize]];
         #[cfg(drm_lease)]
-        if let (Some(_), Some(panel)) = (panel_image, self.second.panel()) {
+        if let (Some(index), Some(panel)) = (panel_image, self.second.panel()) {
             wait.push(panel.available(frame));
-            signal.push(panel.finished(frame));
+            signal.push(panel.finished(index));
         }
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT; 2];
         let buffers = [command_buffer];
@@ -1029,7 +1032,7 @@ impl Presenter for VulkanPresenter {
             .image_indices(&indices);
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
         #[cfg(drm_lease)]
-        self.present_panel(panel_image, frame);
+        self.present_panel(panel_image);
 
         self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
 
@@ -1091,9 +1094,6 @@ impl Drop for VulkanPresenter {
                 self.swapchain_device.destroy_swapchain(self.swapchain, None);
             }
             for semaphore in self.image_available.drain(..) {
-                self.device.destroy_semaphore(semaphore, None);
-            }
-            for semaphore in self.render_finished.drain(..) {
                 self.device.destroy_semaphore(semaphore, None);
             }
             for fence in self.in_flight.drain(..) {

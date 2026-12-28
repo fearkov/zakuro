@@ -35,7 +35,7 @@ pub(super) struct Panel {
     framebuffers: Vec<vk::Framebuffer>,
     /// per frame in flight, signaled when the panel's image is free to draw in
     available: Vec<vk::Semaphore>,
-    /// per frame in flight, signaled when the picture's drawn
+    /// per image, signaled when its picture's drawn, like the window's
     finished: Vec<vk::Semaphore>,
     /// the way the screen's drawn to stand upright on the panel
     orientation: ScreenOrientation,
@@ -99,7 +99,6 @@ impl Panel {
             // safe bc the device is alive and the semaphores are destroyed w/ the panel
             unsafe {
                 self.available.push(device.device.create_semaphore(&info, None).map_err(vk_fail("creating a semaphore"))?);
-                self.finished.push(device.device.create_semaphore(&info, None).map_err(vk_fail("creating a semaphore"))?);
             }
         }
         log::info!(
@@ -231,6 +230,8 @@ impl Panel {
                     )
                     .map_err(vk_fail("creating a second display framebuffer"))?;
                 self.framebuffers.push(framebuffer);
+                let finished = device.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(vk_fail("creating a semaphore"))?;
+                self.finished.push(finished);
             }
         }
         Ok(())
@@ -251,8 +252,8 @@ impl Panel {
         self.available[frame]
     }
 
-    pub(super) fn finished(&self, frame: usize) -> vk::Semaphore {
-        self.finished[frame]
+    pub(super) fn finished(&self, image_index: u32) -> vk::Semaphore {
+        self.finished[image_index as usize]
     }
 
     /// where a finger at panel pixel (x, y) touches the bottom screen, in its 320x240, None outside of it
