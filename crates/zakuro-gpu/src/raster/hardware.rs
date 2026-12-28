@@ -3208,6 +3208,8 @@ impl Hardware {
             self.begin()?;
             self.mark(Work::Clear, false);
             self.end_rendering();
+            // what drew into the image or read it in this batch comes first
+            self.barrier();
             // safe bc we're recording, outside rendering, on an image in the general layout that allows transfers into it
             unsafe {
                 match kind {
