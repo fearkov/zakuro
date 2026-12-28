@@ -28,7 +28,7 @@ extern "C" {
 static TOUCH: AtomicU64 = AtomicU64::new(0);
 const DOWN: u64 = 1 << 63;
 
-/// called by drm_lease_touch.cpp's thread for each touch report
+/// called on drm_lease.c's touch thread for each report
 #[no_mangle]
 extern "C" fn second_display_touch(down: bool, x: c_uint, y: c_uint) {
     let packed = if down { DOWN | (u64::from(x) << 32) | u64::from(y) } else { 0 };
@@ -41,7 +41,7 @@ pub(super) fn touch() -> Option<(u32, u32)> {
     (packed & DOWN != 0).then(|| (((packed & !DOWN) >> 32) as u32, packed as u32))
 }
 
-/// asks the compositor for the panel on a thread of its own, since that can take up to two 5 s timeouts,
+/// asks the compositor for the panel on a thread of its own, since each of its answers can take up to 2 s,
 /// the answer is None when nothing got leased, and the channel closes w/o one if the thread couldn't start
 pub(super) fn request() -> mpsc::Receiver<Option<Output>> {
     let (answer, answered) = mpsc::channel();

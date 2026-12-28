@@ -1,4 +1,4 @@
-//! builds the second panel's lease code (drm_lease/, C on dslease) on Linux w/ the Vulkan presenter,
+//! builds the second panel's lease code (drm_lease/, C on dslease) on ARM Linux w/ the Vulkan presenter,
 //! when pkg-config finds wayland-client and libdrm, w/o them the second display isn't offered
 
 use std::path::{Path, PathBuf};
@@ -8,8 +8,10 @@ const PACKAGES: [&str; 2] = ["wayland-client", "libdrm"];
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(drm_lease)");
-    let linux = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
-    if !linux || std::env::var_os("CARGO_FEATURE_VULKAN").is_none() {
+    // just for ARM handhelds, on any other Linux zakuro would need two more libraries only to start
+    let target = |what: &str| std::env::var(format!("CARGO_CFG_TARGET_{what}")).unwrap_or_default();
+    let handheld = target("OS") == "linux" && target("ARCH") == "aarch64";
+    if !handheld || std::env::var_os("CARGO_FEATURE_VULKAN").is_none() {
         return;
     }
     let folder = Path::new("drm_lease");

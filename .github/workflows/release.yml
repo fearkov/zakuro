@@ -97,7 +97,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cat > notes.md <<'NOTES'
-          On Windows, unzip zakuro-windows-x86_64.zip and run zakuro.exe. On Linux, make Zakuro-x86_64.AppImage (Zakuro-aarch64.AppImage on 64-bit ARM) executable and run it, or extract zakuro-linux-x86_64.tar.gz (zakuro-linux-aarch64.tar.gz on 64-bit ARM) and run ./zakuro, either of which needs the ALSA library (libasound2 on Debian and Ubuntu, alsa-lib on Arch). On macOS, unzip zakuro-macos-arm64.zip on Apple silicon or zakuro-macos-x86_64.zip on Intel and open Zakuro.app. It isn't notarized, so macOS refuses it the first time: allow it in System Settings, Privacy & Security, Open Anyway.
+          On Windows, unzip zakuro-windows-x86_64.zip and run zakuro.exe. On Linux, make Zakuro-x86_64.AppImage (Zakuro-aarch64.AppImage on 64-bit ARM) executable and run it, or extract zakuro-linux-x86_64.tar.gz (zakuro-linux-aarch64.tar.gz on 64-bit ARM) and run ./zakuro, either of which needs the ALSA library (libasound2 on Debian and Ubuntu, alsa-lib on Arch), and on ARM also libwayland-client and libdrm. On macOS, unzip zakuro-macos-arm64.zip on Apple silicon or zakuro-macos-x86_64.zip on Intel and open Zakuro.app. It isn't notarized, so macOS refuses it the first time: allow it in System Settings, Privacy & Security, Open Anyway.
 
           Games need to be decrypted ROMs. Recompiling a game, which makes it run much faster, needs a C compiler. Zakuro uses gcc or clang when the computer has one, and otherwise offers to download Zig, which needs no installing, into its own folder.
           NOTES

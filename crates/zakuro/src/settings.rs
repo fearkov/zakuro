@@ -32,9 +32,10 @@ pub enum Screens {
 }
 
 impl Screens {
-    #[cfg(target_os = "linux")]
+    // the second display is only built in on ARM Linux, see zakuro-gpu's build.rs
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub const ALL: [Screens; 6] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly, Screens::SecondDisplay];
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     pub const ALL: [Screens; 5] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
 
     pub fn name(self) -> &'static str {
