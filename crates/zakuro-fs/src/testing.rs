@@ -16,6 +16,7 @@ pub fn ncch(program_id: u64, code: Option<&[u8]>, files: &[(&str, &[u8])]) -> Ve
         // the exheader after the header, the ExeFS at 0x600 w/ .code its only file
         put(&mut out, 0x1A0, &3u32.to_le_bytes());
         put(&mut out, 0x210, &[0x0010_0000, 1, code.len() as u32].map(u32::to_le_bytes).concat());
+        put(&mut out, 0x400, &program_id.to_le_bytes());
         put(&mut out, 0x600, b".code");
         put(&mut out, 0x60C, &(code.len() as u32).to_le_bytes());
         out.extend_from_slice(code);

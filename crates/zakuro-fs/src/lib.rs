@@ -197,9 +197,10 @@ impl Dlc {
         let offset = self.contents.iter().find(|content| content.index == index)?.offset?;
         let data = self.image.data();
         let ncch = NcchHeader::parse(data.get(offset as usize..)?).ok()?;
-        if !ncch.has_romfs() || (!ncch.is_decrypted() && ncch.crypto_method() != 0) {
+        if !ncch.has_romfs() {
             return None;
         }
+        // an encrypted one has no IVFC header to find, whatever its flags say
         let romfs = RomFs::parse(data, offset + ncch.romfs_offset).ok()?;
         Some((romfs.base, (offset + ncch.romfs_offset + ncch.romfs_size).saturating_sub(romfs.base)))
     }
@@ -236,11 +237,13 @@ impl Title {
         let ncch_data = data.get(ncch_offset as usize..).ok_or(FsError::NoExecutablePartition)?;
         let ncch = NcchHeader::parse(ncch_data)?;
 
-        if !ncch.is_decrypted() && ncch.crypto_method() != 0 {
+        let exheader_raw = &ncch_data[NcchHeader::SIZE..NcchHeader::SIZE + ExHeader::HASHED_SIZE];
+        // plenty of dumps got decrypted w/ their flags left alone, so those don't settle it
+        // the exheader holds the title id again, which encryption turns into garbage
+        let in_the_clear = exheader_raw[0x200..0x208] == ncch.program_id.to_le_bytes();
+        if !ncch.is_decrypted() && ncch.crypto_method() != 0 && !in_the_clear {
             return Err(FsError::Encrypted(ncch.crypto_method()));
         }
-
-        let exheader_raw = &ncch_data[NcchHeader::SIZE..NcchHeader::SIZE + ExHeader::HASHED_SIZE];
         let exheader = ExHeader::parse(exheader_raw)?;
 
         let exefs_offset = ncch_offset + ncch.exefs_offset;
@@ -392,6 +395,32 @@ mod addon_tests {
         assert!(Update::load(&game).is_err(), "a game is not an update");
         std::fs::remove_file(game).unwrap();
         std::fs::remove_file(update).unwrap();
+    }
+
+    /// flags left over from b4 a dump was decrypted don't keep it out, garbage in its exheader does
+    #[test]
+    fn a_decrypted_dump_loads_whatever_its_flags_say() {
+        let mut rom = ncch(GAME, Some(&[1; 8]), &[("a.bin", b"game")]);
+        rom[0x18B] = 1;
+        rom[0x18F] = 0;
+        let path = write("flags", "game.cxi", &rom);
+        assert_eq!(Title::load(&path).unwrap().code().unwrap(), vec![1; 8]);
+        rom[0x400..0x408].copy_from_slice(&[0x3B, 0xED, 0x1D, 0x8B, 0x0C, 0xAD, 0xCD, 0xAE]);
+        std::fs::write(&path, &rom).unwrap();
+        assert!(matches!(Title::load(&path), Err(FsError::Encrypted(1))));
+        std::fs::remove_file(path).unwrap();
+
+        // DLC has no exheader, its RomFS tells
+        let mut content = ncch(DLC, None, &[("quests/1.bin", b"one")]);
+        content[0x18B] = 1;
+        content[0x18F] = 0;
+        let path = write("flags", "dlc.cia", &cia(DLC, 3, &[(0, Some(&content))]));
+        assert!(Dlc::load(&path).unwrap().romfs(0).is_some());
+        let romfs = u32::from_le_bytes(content[0x1B0..0x1B4].try_into().unwrap()) as usize * 0x200;
+        content[romfs..romfs + 4].copy_from_slice(&[0x86, 0xC6, 0x85, 0xD4]);
+        std::fs::write(&path, cia(DLC, 3, &[(0, Some(&content))])).unwrap();
+        assert!(Dlc::load(&path).unwrap().romfs(0).is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     /// DLC lists every content its TMD has, and the RomFS of each it holds
