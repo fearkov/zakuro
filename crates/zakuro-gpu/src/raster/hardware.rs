@@ -54,6 +54,14 @@ const DEPTH_FORMAT: vk::Format = vk::Format::D24_UNORM_S8_UINT;
 /// its floats standing for the console's 24 bits, see float_depth
 const FLOAT_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 
+/// the uses of an image that go thru a view of it
+const VIEWED: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::SAMPLED.as_raw()
+        | vk::ImageUsageFlags::STORAGE.as_raw()
+        | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw(),
+);
+
 /// where a batch keeps its vertices, uniforms and uploads
 const RING_SIZE: u64 = 64 << 20;
 /// batches the GPU may be running while the next one's recorded, so emulation goes on meanwhile
@@ -1993,13 +2001,14 @@ impl Hardware {
     }
 
     /// an image in device memory, put in the general layout by the batch being recorded, it never leaves it
-    fn image(&self, width: u32, height: u32, format: vk::Format, usage: vk::ImageUsageFlags, aspect: vk::ImageAspectFlags) -> Result<Image, String> {
+    /// ends the rendering, a layout can't change inside one
+    fn image(&mut self, width: u32, height: u32, format: vk::Format, usage: vk::ImageUsageFlags, aspect: vk::ImageAspectFlags) -> Result<Image, String> {
         self.image_levels(width, height, 1, format, usage, aspect)
     }
 
     /// same w/ levels sizes, each half the last
     fn image_levels(
-        &self,
+        &mut self,
         width: u32,
         height: u32,
         levels: u32,
@@ -2007,6 +2016,7 @@ impl Hardware {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Image, String> {
+        self.end_rendering();
         // safe bc it's plain object creation on our device, plus a barrier into the command buffer being recorded
         unsafe {
             let image = self
@@ -2037,6 +2047,10 @@ impl Hardware {
             };
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(1);
             let view = self.device.bind_image_memory(image, memory, 0).map_err(vk_error("bind image memory")).and_then(|()| {
+                // one only copied to and from can't have a view, and nobody asks for it
+                if !usage.intersects(VIEWED) {
+                    return Ok(vk::ImageView::null());
+                }
                 self.device
                     .create_image_view(
                         &vk::ImageViewCreateInfo::default()
@@ -4662,7 +4676,6 @@ impl Hardware {
         }
         if !self.copies(twin).contains_key(texture) {
             let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
-            self.end_rendering();
             let image = self.image(texture.width * self.scale, texture.height * self.scale, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
             self.copies(twin).insert(*texture, Copied { image, surface: source, generation, memory: None, used: batch });
         }
@@ -4901,7 +4914,6 @@ impl Hardware {
         };
         if !made {
             let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-            self.end_rendering();
             let image = self.image(width, height, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
             let upright = Some(Upright { image, batch: 0, current: false });
             match twin {
