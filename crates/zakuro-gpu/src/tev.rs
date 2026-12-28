@@ -150,7 +150,7 @@ impl TexEnv {
                 Source::from_raw(source >> 20),
                 Source::from_raw(source >> 24),
             ];
-            // stage 0 has no previous stage; PICA200 substitutes source 2 (source3) for Source::Previous
+            // nothing comes b4 stage 0, there the PICA takes its third source where it asks for the previous one
             if i == 0 {
                 color_sources = color_sources.map(|s| if s == Source::Previous { color_sources[2] } else { s });
                 alpha_sources = alpha_sources.map(|s| if s == Source::Previous { alpha_sources[2] } else { s });
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn pass_through_stages_leave_the_color_alone() {
         let env = TexEnv::read(&passthrough_registers());
-        // stage 0 maps Previous -> source 2 (PrimaryColor here), stages 1..5 are passthrough
+        // stage 0 takes its third source, the primary color here, the other five pass it on
         assert!(!env.passthrough[0]);
         assert!(env.passthrough[1..].iter().all(|&p| p));
         let color = [0.25, 0.5, 0.75, 1.0];
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn stage0_previous_substitutes_source2() {
         let mut registers = passthrough_registers();
-        // Fantasy Life color swatch / eye setup: Replace(Previous) with source2 = Constant (0xE)
+        // how Fantasy Life draws its color swatches and eyes, replace w/ previous and a constant as the third source
         registers[STAGE_REGISTERS[0]] = 0x0E43_0EEF;
         registers[STAGE_REGISTERS[0] + 2] = 0x0002_0000;
         registers[STAGE_REGISTERS[0] + 3] = 0xFF33_6699; // R=0x99, G=0x66, B=0x33, A=0xFF

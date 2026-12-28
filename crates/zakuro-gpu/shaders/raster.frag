@@ -571,7 +571,7 @@ void combine_stage(
         for (uint i = 0u; i < 3u; i++) {
             uint c_src = (source >> (i * 4u)) & 0xFu;
             uint a_src = (source >> (16u + i * 4u)) & 0xFu;
-            // stage 0 has no previous stage; PICA200 substitutes source 2 (source3) for Source::Previous (0xF)
+            // nothing comes b4 stage 0, there the PICA takes its third source where it asks for the previous one
             if (stage == 0u && c_src == 0xFu) {
                 c_src = (source >> 8u) & 0xFu;
             }
