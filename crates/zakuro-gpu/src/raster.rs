@@ -3839,6 +3839,87 @@ mod tests {
         }
     }
 
+    /// a texture of type 3 divides its coords by set 0's w at each pixel, not at the vertices,
+    /// w/o it Kirby Planet Robobot's metal cubes get diagonal streaks and its star map a white star
+    #[test]
+    fn a_projected_texture_divides_its_coordinates() {
+        const TEXTURE: u32 = 0x10000;
+        const IDENTITY: u32 = 0x1B << 5;
+        // across the 8x8 target u goes 0 to 3 and w 1 to 3, so u over w bends, v over w stays a half
+        let corners = [([-1.0, -1.0], [0.0, 0.5, 1.0]), ([3.0, -1.0], [6.0, 2.5, 5.0]), ([-1.0, 3.0], [0.0, 0.5, 1.0])];
+        // the texture's column at each of the target's, floor(8 * 3x / (1 + 2x)) at the pixels' centers
+        let columns = [1, 3, 4, 5, 6, 6, 7, 7];
+
+        // the same corners thru a vertex shader copying v0 and v1 out
+        let mut unit = ShaderUnit::new();
+        unit.descriptors[0] = 0xF | IDENTITY;
+        let mov = |to: u32, from: u32| 0x13 << 26 | to << 21 | from << 12;
+        unit.program[..3].copy_from_slice(&[mov(0, 0), mov(1, 1), 0x22 << 26]);
+        unit.prepare();
+        let inputs = corners.map(|([x, y], [u, v, w])| {
+            let mut input = [shader::ZERO; shader::INPUT_REGISTERS];
+            input[0] = [x, y, -0.5, 1.0];
+            input[1] = [u, v, w, 0.0];
+            input
+        });
+        let shaded = corners.map(|([x, y], [u, v, w])| Vertex {
+            clip: [x, y, -0.5, 1.0],
+            color: [1.0; 4],
+            texcoords: [[u, v], [0.0; 2], [0.0; 2]],
+            quaternion: [0.0, 0.0, 0.0, 1.0],
+            view: [0.0; 3],
+            texcoord0_w: w,
+        });
+
+        let mut registers = target_registers();
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[REG_TEXTURE0_DIMENSIONS] = 8 | 8 << 16;
+        registers[REG_TEXTURE0_ADDRESS] = TEXTURE >> 3;
+        registers[REG_TEXTURE0_PARAMETERS] = 3 << 28 | 2 << 8 | 2 << 12;
+        registers[0x0C0] = 0x3 | 0x3 << 16;
+        for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+            registers[stage] = 0xF | 0xF << 16;
+        }
+        registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        registers[REG_SHADER_OUTPUT_MAP + 1] = 0x1F10_0D0C;
+        registers[REG_VS_OUTPUT_MASK] = 0b11;
+        registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
+
+        // each column of the texture its own red, its tile's texels in Z order, A, B, G and R each
+        let texels: Vec<u8> = (0..64u8).flat_map(|i| [0xFF, 0, 0, 32 * (i & 1 | i >> 1 & 2 | i >> 2 & 4)]).collect();
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
+        let mut renderers = vec![("the CPU", Resources::default())];
+        #[cfg(feature = "vulkan")]
+        if let Ok(hardware) = hardware::Hardware::new() {
+            renderers.push(("the GPU", Resources { hardware: Some(hardware), ..Default::default() }));
+        }
+        for (renderer, mut resources) in renderers {
+            let unshaded = Vertices::Unshaded { vertex_shader: &unit, geometry_shader: &unit, inputs: &inputs, order: None };
+            // a w buffer and a z buffer each have their own fragment shader on the GPU
+            let cases = [("shaded", Vertices::Shaded(&shaded)), ("unshaded", unshaded)].into_iter().flat_map(|case| [(case, 0), (case, 1)]);
+            for ((from, vertices), z_buffer) in cases {
+                registers[REG_DEPTHMAP_ENABLE] = z_buffer;
+                let mut memory = ConsoleMemory::default();
+                memory.write(TEXTURE, &texels);
+                rasterize(&registers, &mut memory, &mut resources, vertices);
+                #[cfg(feature = "vulkan")]
+                if let Some(hardware) = resources.hardware.as_mut() {
+                    hardware.flush(&mut memory).unwrap();
+                }
+                let mut row = [0u8; 8];
+                for (x, red) in row.iter_mut().enumerate() {
+                    // the target's tile is in Z order too
+                    let at = (x & 1 | (x & 2) << 1 | (x & 4) << 2) as u32;
+                    let mut raw = [0u8; 4];
+                    memory.read(COLOR + at * 4, &mut raw);
+                    *red = ColorFormat::Rgba8.decode(&raw)[0] / 32;
+                }
+                assert_eq!(row, columns, "{renderer}, {from} vertices, z buffer {z_buffer}");
+            }
+        }
+    }
+
     /// inside a command list memory only changes where draws write, so a texture gets checked once,
     /// and again after a draw over it or in the next list
     #[test]
