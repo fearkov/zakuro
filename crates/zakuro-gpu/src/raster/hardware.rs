@@ -1046,6 +1046,9 @@ fn generic(fragment: &[u32; FRAGMENT_CONSTANTS]) -> [u32; FRAGMENT_CONSTANTS] {
 /// the depth mode constant's bit for the build of raster.frag that works depth out itself
 const WRITES_DEPTH: u32 = 4;
 
+/// the same constant's bit for a color that leaves the shader weighed for a min or max
+const WEIGHS_COLOR: u32 = 8;
+
 /// the state draws set as they go instead of their pipelines holding it, when the device can,
 /// so draws differing only in it share a pipeline
 /// the generic pipelines are then few enough to make them all at the start,
@@ -1105,6 +1108,46 @@ fn blend_equation(config: u32) -> vk::ColorBlendEquationEXT {
         .dst_color_blend_factor(factor(config >> 20))
         .src_alpha_blend_factor(factor(config >> 24))
         .dst_alpha_blend_factor(factor(config >> 28))
+}
+
+/// a go at a draw's blending
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlendStep {
+    /// the blend function register, when blending
+    blend: Option<u32>,
+    /// the channels it writes
+    mask: u32,
+    /// the source factors the shader weighs its color by, the colors' then the alpha's, 0 when it leaves it alone
+    weighs: u32,
+}
+
+/// a draw's blending as the steps it takes, the ones b4 the last and the last, nearly always just that
+/// the PICA's min and max weigh both sides by their factors and vulkan's don't,
+/// so the shader weighs the source and a step of its own weighs what's in the buffer
+/// colors go b4 alpha bc their factors can read the alpha that's there
+fn blend_steps(config: u32, mask: u32) -> (Vec<BlendStep>, BlendStep) {
+    let one = |factor: u32| matches!(factor & 15, 1 | 15);
+    let weighed = |equation: u32, factors: u32| matches!(equation & 7, 3 | 4) && !(one(factors) && one(factors >> 4));
+    let (colors, alpha) = (weighed(config, config >> 16), weighed(config >> 8, config >> 24));
+    let whole = BlendStep { blend: Some(config), mask, weighs: 0 };
+    if !colors && !alpha {
+        return (Vec::new(), whole);
+    }
+    let mut steps = Vec::new();
+    for (weighed, mask, at, weighs) in
+        [(colors, mask & 7, 16, config >> 16 & 15 | 0x10), (alpha, mask & 8, 24, (config >> 24 & 15) << 4 | 1)]
+    {
+        if mask == 0 {
+            continue;
+        }
+        if weighed && !one(config >> at >> 4) {
+            // the buffer times its factor and nothing of the source
+            steps.push(BlendStep { blend: Some(config & 0xF0 << at), mask, weighs: 0 });
+        }
+        steps.push(BlendStep { blend: Some(config), mask, weighs: if weighed { weighs } else { 0 } });
+    }
+    let last = steps.pop().unwrap_or(whole);
+    (steps, last)
 }
 
 /// the build of raster.frag a pipeline runs, the one leaving depth to the rasterizer or the one working it out
@@ -3908,13 +3951,38 @@ impl Hardware {
         ];
         words.extend(procedural.map(|register| r[register]));
         words.extend([0, 0]);
-        words.extend([r[fog::REG_COLOR], 0, 0, 0]);
+
+        // what the draw may change
+        let mut color_mask = if r[REG_COLOR_BUFFER_WRITE] != 0 { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
+        let mut logic_op = LogicOp::read(r);
+        if !self.logic_ops {
+            // w/o logic ops a draw that keeps the colors can still just not write them
+            if logic_op == Some(LogicOp::Noop) {
+                color_mask = 0;
+            }
+            logic_op = None;
+        }
+        // only the bits compile_pipeline reads, so draws that differ elsewhere share a pipeline
+        let blend = (r[REG_COLOR_OPERATION] & 0x100 != 0).then_some(r[REG_BLEND_FUNC] & 0xFFFF_0707);
+        let (steps, last_step) = match blend {
+            Some(config) => blend_steps(config, color_mask),
+            None => (Vec::new(), BlendStep { blend: None, mask: color_mask, weighs: 0 }),
+        };
+        let weighing = |weighs: u32| [weighs, if weighs == 0 { 0 } else { r[REG_BLEND_COLOR] }];
+        words.push(r[fog::REG_COLOR]);
+        words.extend(weighing(last_step.weighs));
+        words.push(0);
         let uniform_offset = self.stage_block(&mut block, UNIFORM_SIZE, self.uniform_alignment);
+        // the steps b4 the last one read the same but for that
+        let mut step_uniforms = Vec::new();
+        for step in &steps {
+            block.words.clone_from(&block.last);
+            block.words[UNIFORM_WORDS - 3..UNIFORM_WORDS - 1].copy_from_slice(&weighing(step.weighs));
+            step_uniforms.push(self.stage_block(&mut block, UNIFORM_SIZE, self.uniform_alignment));
+        }
         self.uniforms = block;
         let uniform_offset = uniform_offset?;
 
-        // what the draw may change
-        let color_mask = if r[REG_COLOR_BUFFER_WRITE] != 0 { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
         let mask = r[REG_DEPTH_COLOR_MASK];
         let writable = r[REG_DEPTH_STENCIL_WRITE] != 0;
         let depth_test = mask & 1 != 0;
@@ -3925,17 +3993,6 @@ impl Hardware {
             0 => r[REG_STENCIL_TEST] & !0x70 | 0x10,
             _ => r[REG_STENCIL_TEST],
         };
-        // only the bits compile_pipeline reads, so draws that differ elsewhere share a pipeline
-        let blend = (r[REG_COLOR_OPERATION] & 0x100 != 0).then_some(r[REG_BLEND_FUNC] & 0xFFFF_0707);
-        let mut logic_op = LogicOp::read(r);
-        let mut color_mask = color_mask;
-        if !self.logic_ops {
-            // w/o logic ops a draw that keeps the colors can still just not write them
-            if logic_op == Some(LogicOp::Noop) {
-                color_mask = 0;
-            }
-            logic_op = None;
-        }
         // only the bits the shader reads, so draws that differ elsewhere share a pipeline
         let mut fragment = [0u32; FRAGMENT_CONSTANTS];
         for (i, base) in STAGE_REGISTERS.into_iter().enumerate() {
@@ -3952,15 +4009,23 @@ impl Hardware {
         // what stands in for a translated program's pipeline (the interpreter) has the program staged and bound anyway
         // what's dynamic gets set below instead of held by the pipeline
         let dynamic = self.dynamic;
-        let key = PipelineKey {
-            blend: blend.filter(|_| !dynamic.blend),
-            logic_op: logic_op.filter(|_| !dynamic.logic_op),
-            mask: if dynamic.blend { 0xF } else { color_mask },
-            depth: depth.is_some(),
-            vertex,
-            fragment,
+        let key = |step: BlendStep| {
+            let mut fragment = fragment;
+            fragment[28] |= if step.weighs != 0 { WEIGHS_COLOR } else { 0 };
+            PipelineKey {
+                blend: step.blend.filter(|_| !dynamic.blend),
+                logic_op: logic_op.filter(|_| !dynamic.logic_op),
+                mask: if dynamic.blend { 0xF } else { step.mask },
+                depth: depth.is_some(),
+                vertex,
+                fragment,
+            }
         };
-        let pipeline = self.pipeline_for(key, translating)?;
+        let mut step_pipelines = Vec::new();
+        for &step in &steps {
+            step_pipelines.push(self.pipeline_for(key(step), translating)?);
+        }
+        let pipeline = self.pipeline_for(key(last_step), translating)?;
 
         self.mark(Work::Draw, false);
         if self.uploads {
@@ -4048,8 +4113,8 @@ impl Hardware {
             stencil: (stencil_compare, r[REG_STENCIL_OP]),
             writable,
             blend_constants: r[REG_BLEND_COLOR].to_le_bytes().map(|c| c as f32 / 255.0),
-            blend,
-            color_mask,
+            blend: last_step.blend,
+            color_mask: last_step.mask,
             logic_op,
             views,
             samplers,
@@ -4060,13 +4125,24 @@ impl Hardware {
             count: vertex_count as u32,
             topology,
         };
-        if real {
-            self.record(&recorded);
+        // the steps b4 the last one leave depth and stencil for it to write
+        for ((step, uniforms), pipeline) in steps.iter().zip(step_uniforms).zip(step_pipelines) {
+            let (blend, color_mask, uniforms) = (step.blend, step.mask, uniforms?);
+            let earlier = Recorded { pipeline, uniforms, blend, color_mask, depth_write: false, writable: false, ..recorded };
+            self.record_into(&earlier, real, twin.then_some(twin_views));
         }
-        if twin {
-            self.twin_draws.push(Recorded { views: twin_views, ..recorded });
-        }
+        self.record_into(&recorded, real, twin.then_some(twin_views));
         Ok(())
+    }
+
+    /// records a draw into its buffers now, and into their twins w/ the views it reads there once the rendering is over
+    fn record_into(&mut self, recorded: &Recorded, real: bool, twin: Option<[vk::ImageView; 3]>) {
+        if real {
+            self.record(recorded);
+        }
+        if let Some(views) = twin {
+            self.twin_draws.push(Recorded { views, ..*recorded });
+        }
     }
 
     /// records a draw inside the rendering into its buffers or their twins

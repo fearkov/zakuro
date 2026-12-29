@@ -4078,7 +4078,7 @@ mod tests {
         assert_eq!(differing, 0);
     }
 
-    /// blending, color masks and logic ops come out on the GPU like in software,
+    /// blending, color masks, logic ops, depth and stencil come out on the GPU like in software,
     /// over draws one after another that each do something else,
     /// like draws sharing a pipeline do when the GPU sets that as it goes
     /// each draw covers a row of its own, so none blends over another's
@@ -4109,17 +4109,26 @@ mod tests {
         let mut software = ConsoleMemory::default();
         let mut gpu = ConsoleMemory::default();
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
-        for round in 0..40 {
+        for round in 0..60 {
             let start: Vec<u8> = (0..64 * 4).map(|_| random(256) as u8).collect();
-            software.write(COLOR, &start);
-            gpu.write(COLOR, &start);
+            let depths: Vec<u8> = (0..64 * 4).map(|_| random(256) as u8).collect();
+            for memory in [&mut software, &mut gpu] {
+                memory.write(COLOR, &start);
+                memory.write(DEPTH, &depths);
+            }
             // software blends in floats and truncates, GPUs round, so a blended row can be a step off, a logic op's not at all
             let mut steps = [0u8; 8];
             for (k, steps) in steps.iter_mut().enumerate() {
                 let mut registers = target_registers();
                 if !logic_ops || random(2) == 0 {
                     let (color, alpha) = (random(6), random(6));
-                    let factors = [random(16), random(16), random(16), random(16)];
+                    let mut factors = [random(16), random(16), random(16), random(16)];
+                    // the one thing the GPU can't do, a min or max w/ its source weighed by what's in the buffer
+                    for (equation, factor) in [(color, 0), (alpha, 2)] {
+                        if matches!(equation, 3 | 4) && matches!(factors[factor], 4 | 5 | 8 | 9 | 14) {
+                            factors[factor] = 1;
+                        }
+                    }
                     registers[REG_COLOR_OPERATION] = 0x100;
                     registers[REG_BLEND_FUNC] =
                         color | alpha << 8 | factors[0] << 16 | factors[1] << 20 | factors[2] << 24 | factors[3] << 28;
@@ -4129,7 +4138,10 @@ mod tests {
                     registers[REG_COLOR_OPERATION] = 0;
                     registers[REG_LOGIC_OP] = random(16);
                 }
-                registers[REG_DEPTH_COLOR_MASK] = random(16) << 8;
+                // some blending takes the GPU more than one go, which can't show in the depth and the stencil
+                registers[REG_DEPTH_COLOR_MASK] = random(16) << 8 | random(8) << 4 | random(2) << 12 | random(2);
+                registers[REG_STENCIL_TEST] = random(256) << 24 | random(256) << 16 | 0xFF << 8 | random(8) << 4 | random(2);
+                registers[REG_STENCIL_OP] = random(8) << 8 | random(8) << 4 | random(8);
                 // a quarter above a byte, software truncates and the GPU rounds to the same byte
                 let color = std::array::from_fn(|_| (random(255) as f32 + 0.25) / 255.0);
                 rasterize_shaded(&registers, &mut software, &mut Resources::default(), &row(k as u32, color));
@@ -4144,6 +4156,9 @@ mod tests {
                     gpu.read(at, &mut b);
                     let off = a.iter().zip(&b).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
                     assert!(off <= steps, "round {round}, row {y} is off by {off}, {a:?} against {b:?}");
+                    software.read(at - COLOR + DEPTH, &mut a);
+                    gpu.read(at - COLOR + DEPTH, &mut b);
+                    assert_eq!(a, b, "the depth and stencil of round {round}, row {y}");
                 }
             }
         }

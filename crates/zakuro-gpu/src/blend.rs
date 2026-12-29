@@ -33,9 +33,9 @@ impl Equation {
             Equation::Add => s + d,
             Equation::Subtract => s - d,
             Equation::ReverseSubtract => d - s,
-            // min and max ignore the factors, like in OpenGL
-            Equation::Min => source.min(dest),
-            Equation::Max => source.max(dest),
+            // the factors count here too, unlike in OpenGL
+            Equation::Min => s.min(d),
+            Equation::Max => s.max(d),
         }
         .clamp(0.0, 1.0)
     }
@@ -274,6 +274,19 @@ mod tests {
         let blend = Blend::read(&registers(0x1111_0000)).unwrap();
         let out = blend.apply([0.25, 0.25, 0.25, 1.0], [0.5, 0.5, 0.5, 1.0]);
         assert!((out[0] - 0.75).abs() < 1e-5, "red {}", out[0]);
+    }
+
+    /// max weighs both sides first, Super Mystery Dungeon fades what's drawn over a cleared buffer w/ it
+    #[test]
+    fn min_and_max_weigh_both_sides() {
+        // max for both, src = ConstantColor (10), dst = One (1)
+        let mut max = registers(0x1A1A_0404);
+        max[REG_BLEND_COLOR] = 0x7F00_00FF;
+        let out = Blend::read(&max).unwrap().apply([0.5, 1.0, 1.0, 1.0], [0.25, 0.25, 0.0, 0.0]);
+        assert_eq!(out, [0.5, 0.25, 0.0, 127.0 / 255.0]);
+        // min for both, src = One, dst = SrcAlpha (6)
+        let min = registers(0x6161_0303);
+        assert_eq!(Blend::read(&min).unwrap().apply([0.5, 0.25, 1.0, 0.5], [0.75, 1.0, 0.5, 1.0]), [0.375, 0.25, 0.25, 0.5]);
     }
 
     /// shadow volumes mark the stencil buffer w/ a logic op that leaves the colors alone

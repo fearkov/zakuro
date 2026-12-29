@@ -90,7 +90,7 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     Light lights[8];
     // the procedural texture's registers, the config, the noise's u and v and its frequencies, then its table's config and offset
     uvec4 proctex[2];
-    // x, the fog's color
+    // x, the fog's color, y, the source factors a min or max weighs by, the colors' then the alpha's, 0 w/o any, z, the blend color
     uvec4 fog;
 };
 
@@ -634,6 +634,22 @@ float fragment_depth() {
 }
 #endif
 
+// a source factor by the PICA's number, one that reads the buffer can't be had here and comes out as one
+vec4 source_factor(uint factor, vec4 color, vec4 constant) {
+    switch (factor) {
+        case 0u: return vec4(0.0);
+        case 2u: return color;
+        case 3u: return 1.0 - color;
+        case 6u: return color.aaaa;
+        case 7u: return 1.0 - color.aaaa;
+        case 10u: return constant;
+        case 11u: return 1.0 - constant;
+        case 12u: return constant.aaaa;
+        case 13u: return 1.0 - constant.aaaa;
+        default: return vec4(1.0);
+    }
+}
+
 void main() {
     vec4 primary = clamp(in_color, 0.0, 1.0);
 
@@ -696,6 +712,11 @@ void main() {
         color.rgb = floor(factor * color.rgb + (1.0 - factor) * fog_color);
     }
     precise vec4 written = color / 255.0;
+    // vulkan's min and max leave the factors out, so the source goes there weighed already
+    if (DYNAMIC != 0u ? fog.y != 0u : (DEPTH_MODE & 8u) != 0u) {
+        vec4 constant = unpack_color(fog.z);
+        written *= vec4(source_factor(fog.y & 15u, written, constant).rgb, source_factor(fog.y >> 4, written, constant).a);
+    }
     out_color = written;
 
 #ifdef WRITES_DEPTH
