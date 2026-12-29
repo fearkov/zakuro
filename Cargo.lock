@@ -3101,7 +3101,7 @@ dependencies = [
 [[package]]
 name = "recomp-abi"
 version = "0.1.0"
-source = "git+https://github.com/fearkov/3dsrecomp#1bcac425865b4a9a868e7540357a924fb0f37b7a"
+source = "git+https://github.com/fearkov/3dsrecomp#b06b83319bc8431c2256c5d5ec1176d2c467f12f"
 dependencies = [
  "libloading",
 ]
@@ -3109,7 +3109,7 @@ dependencies = [
 [[package]]
 name = "recomp3ds"
 version = "0.1.0"
-source = "git+https://github.com/fearkov/3dsrecomp#1bcac425865b4a9a868e7540357a924fb0f37b7a"
+source = "git+https://github.com/fearkov/3dsrecomp#b06b83319bc8431c2256c5d5ec1176d2c467f12f"
 dependencies = [
  "libc",
  "recomp-abi",
