@@ -60,11 +60,14 @@ pub fn installed(tools: &Path) -> Option<Compiler> {
     program.is_file().then(|| Compiler::new(program, &["cc"]))
 }
 
-/// the program downloads go thru, curl, which Linux, macOS and Windows 10+ mostly have, or else wget, some Linux systems have that instead
+/// what downloads go thru, curl, which Linux, macOS and Windows 10+ mostly have, or else wget, some Linux systems have that instead,
+/// or windows itself w/ neither around, like under wine
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Fetcher {
     Curl,
     Wget,
+    #[cfg(windows)]
+    Windows,
 }
 
 impl Fetcher {
@@ -72,13 +75,18 @@ impl Fetcher {
         let runs = |program: &str| {
             Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
         };
-        [Fetcher::Curl, Fetcher::Wget].into_iter().find(|fetcher| runs(fetcher.program()))
+        let found = [Fetcher::Curl, Fetcher::Wget].into_iter().find(|fetcher| runs(fetcher.program()));
+        #[cfg(windows)]
+        let found = found.or(Some(Fetcher::Windows));
+        found
     }
 
     fn program(self) -> &'static str {
         match self {
             Fetcher::Curl => "curl",
             Fetcher::Wget => "wget",
+            #[cfg(windows)]
+            Fetcher::Windows => "WinHTTP",
         }
     }
 
@@ -100,13 +108,30 @@ impl Fetcher {
                     None => command.arg("-"),
                 };
             }
+            #[cfg(windows)]
+            Fetcher::Windows => unreachable!("windows downloads w/o a program"),
         }
         command.arg(url);
         command
     }
+
+    /// the text at url, none when it can't be had
+    fn text(self, url: &str) -> Option<String> {
+        #[cfg(windows)]
+        if self == Fetcher::Windows {
+            let mut text = Vec::new();
+            let taken = crate::winhttp::get(url, &mut |bytes| {
+                text.extend_from_slice(bytes);
+                Ok(())
+            });
+            return taken.is_ok().then(|| String::from_utf8_lossy(&text).into_owned());
+        }
+        let output = self.command(url, None, 30).stderr(Stdio::null()).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
 }
 
-/// can Zakuro download Zig here, having curl or wget to do it
+/// can Zakuro download Zig here, having curl or wget to do it, windows can do without
 pub fn can_download() -> bool {
     Fetcher::find().is_some()
 }
@@ -150,16 +175,8 @@ pub fn download(tools: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Re
 
 /// the mirrors the Zig project lists, in a random order, none when the list can't be had
 fn mirrors(fetcher: Fetcher) -> Vec<String> {
-    let listed = fetcher.command(MIRRORS, None, 30).stderr(Stdio::null()).output();
-    let mut mirrors: Vec<String> = match listed {
-        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("https://"))
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    };
+    let listed = fetcher.text(MIRRORS).unwrap_or_default();
+    let mut mirrors: Vec<String> = listed.lines().map(str::trim).filter(|line| line.starts_with("https://")).map(str::to_owned).collect();
     // a shuffle seeded by the clock, so the downloads spread over them
     let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |time| time.as_nanos() as u64) | 1;
     for i in (1..mirrors.len()).rev() {
@@ -174,6 +191,19 @@ fn mirrors(fetcher: Fetcher) -> Vec<String> {
 /// downloads url to path, following how much of size arrived
 fn fetch(fetcher: Fetcher, url: &str, path: &Path, size: u64, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
+    #[cfg(windows)]
+    if fetcher == Fetcher::Windows {
+        let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+        let mut arrived = 0;
+        return crate::winhttp::get(url, &mut |bytes| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_owned());
+            }
+            arrived += bytes.len() as u64;
+            progress((arrived as f32 / size as f32).min(1.0));
+            std::io::Write::write_all(&mut file, bytes).map_err(|error| error.to_string())
+        });
+    }
     let mut child = fetcher
         .command(url, Some(path), 1800)
         .stdout(Stdio::null())
@@ -220,23 +250,15 @@ fn verify(path: &Path, archive: &Archive) -> Result<(), String> {
     Ok(())
 }
 
-/// unpacks the archive into its folder in tools w/ tar, which reads the zip on Windows too
+/// unpacks the archive into its folder in tools, the zip windows gets by hand and the others w/ tar
 /// the archive holds a single folder, renamed to `zig-<version>` once it's all there
 fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
     let staging = tools.join(format!("zig-{VERSION}.unpacking"));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-    let xz = archive.to_string_lossy().ends_with(".tar.xz.part");
-    let status = Command::new("tar")
-        .arg(if xz { "-xJf" } else { "-xf" })
-        .arg(archive)
-        .arg("-C")
-        .arg(&staging)
-        .status()
-        .map_err(|error| format!("tar could not start, {error}"))?;
-    if !status.success() {
+    if let Err(error) = extract(archive, &staging) {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err("tar could not unpack it".to_owned());
+        return Err(format!("could not unpack Zig, {error}"));
     }
     let inner = std::fs::read_dir(&staging)
         .map_err(|error| error.to_string())?
@@ -248,6 +270,20 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
     std::fs::rename(&inner, &target).map_err(|error| error.to_string())?;
     let _ = std::fs::remove_dir_all(&staging);
     Ok(())
+}
+
+#[cfg(windows)]
+fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
+    crate::unzip::unzip(archive, dir)
+}
+
+#[cfg(not(windows))]
+fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
+    match Command::new("tar").arg("-xJf").arg(archive).arg("-C").arg(dir).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("tar failed, {status}")),
+        Err(error) => Err(format!("tar could not start, {error}")),
+    }
 }
 
 #[cfg(test)]

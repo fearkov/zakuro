@@ -37,6 +37,7 @@ gilrs = { version = "0.11.2", features = ["serde-serialize"] }
 
 [dev-dependencies]
 zakuro-fs = { workspace = true, features = ["testing"] }
+flate2 = "1.1"
 
 # the computer's camera, for the console's, w/ the frames turned into pictures here instead of by its C decoder
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -44,6 +45,9 @@ nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l
 
 [target.'cfg(windows)'.dependencies]
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
+# downloading Zig and unpacking it where there's no curl or tar
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp"] }
+flate2 = "1.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # the Switch's Pro Controller read from its own reports, opened shared w/ the system, which puts it in a mode gilrs reads wrong

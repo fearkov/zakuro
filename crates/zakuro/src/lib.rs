@@ -15,6 +15,10 @@ mod pro_controller;
 mod recompile;
 mod report;
 mod settings;
+#[cfg(any(windows, test))]
+mod unzip;
+#[cfg(windows)]
+mod winhttp;
 mod zig;
 
 use std::path::{Path, PathBuf};
