@@ -22,10 +22,23 @@ fn bundled() -> Option<std::path::PathBuf> {
     Some(program.parent()?.parent()?.join("Frameworks/libMoltenVK.dylib"))
 }
 
+/// AMD's layer for laptops w/ two GPUs shows programs just the one it went for, often the slow one
+/// w/ this set it stays out of the way and we get to pick, unless the player set it b4
+#[cfg(windows)]
+fn show_every_gpu() {
+    const LAYER_OFF: &str = "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1";
+    if std::env::var_os(LAYER_OFF).is_none() {
+        // safe bc windows keeps its environment behind a lock
+        unsafe { std::env::set_var(LAYER_OFF, "1") };
+    }
+}
+
 /// the system's Vulkan library by the loader's name, or on macOS the one Zakuro.app ships w/ first,
 /// then from where Homebrew and the Vulkan SDK put it
 /// the error is the one for the loader's name, which says where it looked
 pub(crate) fn entry() -> Result<ash::Entry, ash::LoadingError> {
+    #[cfg(windows)]
+    show_every_gpu();
     #[cfg(target_os = "macos")]
     if let Some(path) = bundled().filter(|path| path.is_file()) {
         // safe bc it's a Vulkan library at a path of its own
