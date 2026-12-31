@@ -11,6 +11,8 @@ mod drm_lease;
 #[cfg(all(feature = "vulkan", drm_lease))]
 mod vulkan_panel;
 
+use std::time::Duration;
+
 /// one screen's pixels, already converted to straight RGBA8, or where they are on the GPU, for a presenter sharing the renderer's device
 pub struct ScreenImage<'a> {
     pub width: u32,
@@ -365,6 +367,15 @@ pub enum PresentError {
     Backend(String),
     #[error("the swapchain is out of date and was recreated")]
     OutOfDate,
+}
+
+/// what showing a frame waited for
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Waited {
+    /// the GPU, still at the frames b4 it
+    pub gpu: Duration,
+    /// the display, or a driver that lets only so many frames through
+    pub display: Duration,
 }
 
 pub trait Presenter {

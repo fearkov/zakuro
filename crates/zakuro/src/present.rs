@@ -1,5 +1,7 @@
 //! wiring a presentation backend to a winit window
 
+use std::time::{Duration, Instant};
+
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
 use glutin::display::GetGlDisplay;
@@ -12,7 +14,7 @@ use winit::window::{Window, WindowAttributes};
 
 use zakuro_gpu::backend::gl::GlPresenter;
 use zakuro_gpu::backend::vulkan::VulkanPresenter;
-use zakuro_gpu::{Overlay, PresentError, Presenter, RendererKind, ScreenImage, ScreenLayout, ScreenOrientation, SharedDevice};
+use zakuro_gpu::{Overlay, PresentError, Presenter, RendererKind, ScreenImage, ScreenLayout, ScreenOrientation, SharedDevice, Waited};
 
 // exactly one backend exists per process, so the size of the largest variant isn't worth an extra allocation to avoid
 #[allow(clippy::large_enum_variant)]
@@ -21,6 +23,8 @@ pub enum Backend {
         presenter: GlPresenter,
         context: PossiblyCurrentContext,
         surface: Surface<WindowSurface>,
+        /// how long the last swap took
+        swap: Duration,
     },
     Vulkan(VulkanPresenter),
     /// no window output, used when a backend couldn't start but the emulator should still run
@@ -60,6 +64,7 @@ impl Backend {
                 presenter,
                 context,
                 surface,
+                ..
             } => {
                 presenter.resize(width, height);
                 surface.resize(
@@ -79,6 +84,15 @@ impl Backend {
             Backend::OpenGl { .. } => true,
             Backend::Vulkan(presenter) => presenter.waits_for_display(),
             Backend::None => false,
+        }
+    }
+
+    /// what showing the last frame waited for
+    pub fn waited(&self) -> Waited {
+        match self {
+            Backend::OpenGl { swap, .. } => Waited { display: *swap, ..Waited::default() },
+            Backend::Vulkan(presenter) => presenter.waited(),
+            Backend::None => Waited::default(),
         }
     }
 
@@ -162,11 +176,14 @@ impl Backend {
                 presenter,
                 context,
                 surface,
+                swap,
             } => {
+                *swap = Duration::ZERO;
                 presenter.present(top, bottom, right, overlay)?;
-                surface
-                    .swap_buffers(context)
-                    .map_err(|e| PresentError::Backend(e.to_string()))
+                let start = Instant::now();
+                let swapped = surface.swap_buffers(context);
+                *swap = start.elapsed();
+                swapped.map_err(|e| PresentError::Backend(e.to_string()))
             }
             Backend::Vulkan(presenter) => presenter.present(top, bottom, right, overlay),
             Backend::None => Ok(()),
@@ -243,6 +260,7 @@ fn create_opengl(
             presenter,
             context,
             surface,
+            swap: Duration::ZERO,
         },
     ))
 }

@@ -10,6 +10,7 @@ mod input;
 mod library;
 mod menus;
 mod microphone;
+mod pacing;
 mod present;
 mod pro_controller;
 mod recompile;
@@ -38,6 +39,7 @@ use gui::Gui;
 use input::Keyboard;
 use library::Library;
 use menus::{Action, Menus};
+use pacing::Pacing;
 use present::Backend;
 use recompile::{Job, Stage, Toolchain, Wanted};
 use settings::{CameraSource, MicrophoneSource, Renderer, Screens, Settings};
@@ -137,14 +139,13 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         cursor: (0.0, 0.0),
         last_title_update: Instant::now(),
         next_frame: Instant::now(),
-        skipped: 0,
+        pacing: Pacing::new(Instant::now()),
         shown: 0,
         spent: Spent::default(),
         paused: false,
         fast_forward_key: false,
         fast_forwarding: false,
         focused: true,
-        next_shown: Instant::now(),
         stop: false,
         camera: None,
         microphone: None,
@@ -445,8 +446,8 @@ struct App {
     /// frames run to a schedule instead of one after another,
     /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
     next_frame: Instant,
-    /// frames in a row not shown while catching up
-    skipped: u32,
+    /// which frames get shown
+    pacing: Pacing,
     /// frames shown since the title was last updated
     shown: u32,
     /// how long emulating and showing frames took since the title was last updated, for the frame rate's log
@@ -459,8 +460,6 @@ struct App {
     focused: bool,
     /// the game runs as fast as it can, its sound left out
     fast_forwarding: bool,
-    /// when fast forward shows its next frame, on a grid at the console's frame rate
-    next_shown: Instant,
     stop: bool,
     /// what the running game's cameras were given to see, to give them another only when the settings change it
     camera: Option<(CameraSource, Option<PathBuf>)>,
@@ -489,6 +488,8 @@ struct App {
 struct Spent {
     emulating: Times,
     showing: Times,
+    /// the part of showing them that was the display or the driver holding them back
+    held: Times,
 }
 
 #[derive(Default)]
@@ -518,14 +519,6 @@ const FRAME_TIME: Duration =
     Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
 /// how far behind the schedule may fall b4 it starts over instead of running fast to catch up, after a pause say
 const CATCH_UP_LIMIT: Duration = Duration::from_millis(200);
-/// frames that may go unshown in a row while catching up
-const MAX_SKIPPED: u32 = 4;
-
-/// does a frame go unshown, the game running behind the schedule w/ a presenter that waits for the display,
-/// and fewer than MAX_SKIPPED unshown b4 it
-fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool {
-    playing && behind && waits && skipped < MAX_SKIPPED
-}
 
 /// what the player is told when the 3D can't be drawn on the GPU
 const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't working on this computer, so it's drawn in software. \
@@ -1404,21 +1397,16 @@ impl App {
                 None => Instant::now(),
             };
         }
-        // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
-        // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
-        // fast forward shows them at the console's frame rate, waiting on the display for no more
-        let behind = Instant::now() > self.next_frame;
+        let now = Instant::now();
         let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-        let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
-        if unshown {
-            self.skipped += 1;
-        } else {
-            self.skipped = 0;
-            let start = Instant::now();
+        let shows = if fast { self.pacing.shows_fast(now) } else { !playing || now <= self.next_frame || self.pacing.shows_late(now, waits) };
+        if shows {
             self.present(event_loop);
-            // the next one a frame later, or right away after falling behind, at the console's rate on average
-            self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
-            self.spent.showing.add(start.elapsed());
+            let took = now.elapsed();
+            let waited = self.backend.as_ref().map(Backend::waited).unwrap_or_default();
+            self.pacing.shown(now + took, took, waited);
+            self.spent.showing.add(took);
+            self.spent.held.add(waited.display);
             self.shown += 1;
         }
 
@@ -1427,10 +1415,10 @@ impl App {
             self.shown = 0;
             self.last_title_update = Instant::now();
             if let Some(game) = &self.game {
-                let Spent { emulating, showing } = std::mem::take(&mut self.spent);
+                let Spent { emulating, showing, held } = std::mem::take(&mut self.spent);
                 log::debug!(
                     target: "zakuro::fps",
-                    "{:.1} frames emulated and {shown:.1} shown a second, emulating took {emulating}, showing {showing}",
+                    "{:.1} frames emulated and {shown:.1} shown a second, emulating took {emulating}, showing {showing}, held back {held}",
                     game.fps
                 );
             }
@@ -1848,19 +1836,3 @@ fn shown_right(system: &mut System) -> Option<(zakuro_core::Screen, Option<GpuSc
 
 /// keeps the renderer kind referenced even when a backend feature is off
 const _: RendererKind = RendererKind::Software;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// a frame only goes unshown while the game runs behind w/ a presenter that waits for the display, a few in a row at most
-    #[test]
-    fn frames_go_unshown_only_when_showing_would_wait() {
-        assert!(skips_showing(true, true, true, 0));
-        assert!(skips_showing(true, true, true, MAX_SKIPPED - 1));
-        assert!(!skips_showing(true, true, true, MAX_SKIPPED), "a few in a row at most");
-        assert!(!skips_showing(true, true, false, 0), "mailbox shows every frame");
-        assert!(!skips_showing(true, false, true, 0), "on time");
-        assert!(!skips_showing(false, true, true, 0), "paused");
-    }
-}

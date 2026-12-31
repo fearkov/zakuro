@@ -3,6 +3,7 @@
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -10,7 +11,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use super::vulkan_overlay::OverlayPainter;
 #[cfg(drm_lease)]
 use super::vulkan_panel::{self, SecondDisplay};
-use super::{place, GpuScreen, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
+use super::{place, GpuScreen, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport, Waited};
 use crate::raster::hardware::{can_render, render_device};
 use crate::SharedDevice;
 
@@ -113,6 +114,8 @@ pub struct VulkanPresenter {
     shared: Option<Arc<SharedDevice>>,
     /// does a present wait for the display, like FIFO does
     waits: bool,
+    /// what the last frame waited for
+    waited: Waited,
 
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -400,6 +403,7 @@ impl VulkanPresenter {
             gpu_sets,
             shared: ManuallyDrop::into_inner(shared),
             waits: true,
+            waited: Waited::default(),
             command_pool,
             command_buffers,
             image_available,
@@ -614,6 +618,11 @@ impl VulkanPresenter {
     /// does a present wait for the display, instead of handing the frame over and moving on
     pub fn waits_for_display(&self) -> bool {
         self.waits
+    }
+
+    /// what showing the last frame waited for
+    pub fn waited(&self) -> Waited {
+        self.waited
     }
 
     /// puts the bottom screen on a second display the compositor leases (a dual-screen handheld's lower panel in
@@ -897,6 +906,7 @@ impl Presenter for VulkanPresenter {
         right: ScreenImage<'_>,
         overlay: &Overlay,
     ) -> Result<(), PresentError> {
+        self.waited = Waited::default();
         #[cfg(drm_lease)]
         {
             let mut second = std::mem::take(&mut self.second);
@@ -924,12 +934,15 @@ impl Presenter for VulkanPresenter {
 
         let frame = self.frame;
         let fence = self.in_flight[frame];
+        let start = Instant::now();
         unsafe {
             self.device
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(vk_fail("waiting for a fence"))?;
         }
+        self.waited.gpu = start.elapsed();
 
+        let start = Instant::now();
         let acquired = unsafe {
             self.swapchain_device.acquire_next_image(
                 self.swapchain,
@@ -938,6 +951,7 @@ impl Presenter for VulkanPresenter {
                 vk::Fence::null(),
             )
         };
+        self.waited.display = start.elapsed();
         let (image_index, suboptimal) = match acquired {
             Ok(result) => result,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -1030,7 +1044,9 @@ impl Presenter for VulkanPresenter {
             .wait_semaphores(&signal[..1])
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let start = Instant::now();
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
+        self.waited.display += start.elapsed();
         #[cfg(drm_lease)]
         self.present_panel(panel_image);
 
