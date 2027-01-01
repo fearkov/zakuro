@@ -144,7 +144,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
                 title.program_id()
             );
         } else {
-            match crate::recompiled::Library::linked(linked) {
+            match crate::recompiled::Library::linked(linked, &mut system.memory) {
                 // code a mod or the update changed would keep running as recompiled and crash where the update moved stuff
                 Ok(library) if (modded || updated) && !library.checks_itself() => log::warn!(
                     "{} changed the game's code and the code linked in can't tell where, which a program 3dsrecomp port makes now can, interpreting everything",
@@ -165,7 +165,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         }
     } else if let Some(path) = system.config.recompiled.clone().or_else(|| installed(&system, &title)) {
         let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
-        match crate::recompiled::Library::open(&path) {
+        match crate::recompiled::Library::open(&path, &mut system.memory) {
             // code a mod or the update changed would keep running as recompiled
             // a lib that can't tell is older than recompiling w/ the update, it was made from the game w/o it
             Ok(library) if (modded || updated) && !library.checks_itself() => log::warn!(
@@ -238,7 +238,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
     }
     system.hints = None;
     system.recompiled = None;
-    let mut library = crate::recompiled::Library::open(path).map_err(|error| format!("could not load {}, {error}", path.display()))?;
+    let mut library = crate::recompiled::Library::open(path, &mut system.memory).map_err(|error| format!("could not load {}, {error}", path.display()))?;
     if !library.checks_itself() {
         let modded = crate::mods::code(title, system.config.data_dir.as_deref()).is_ok_and(|(_, modded)| modded);
         if modded || title.update().is_some() {

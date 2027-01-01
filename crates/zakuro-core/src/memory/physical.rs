@@ -1,5 +1,8 @@
 //! physical memory and the FCRAM page allocator
 
+use std::ops::{Deref, DerefMut};
+
+use recomp_abi::view::Object;
 use zakuro_common::memory_map::*;
 
 /// which of the kernel's three FCRAM regions an allocation comes from
@@ -17,13 +20,41 @@ pub struct PhysicalBlock {
     pub size: u32,
 }
 
+/// one of the console's memories, a stretch of the object that holds them all
+pub struct Store {
+    at: *mut u8,
+    len: usize,
+}
+
+// safe bc the object it's in lives next to it, and it's the only way in there like a boxed slice
+unsafe impl Send for Store {}
+unsafe impl Sync for Store {}
+
+impl Deref for Store {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // safe, same, whole and written since the object was made
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // safe, same
+        unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
+    }
+}
+
 /// backing store for all physical memory the cpu can reach
 pub struct PhysicalMemory {
-    pub fcram: Box<[u8]>,
-    pub vram: Box<[u8]>,
-    pub dsp_ram: Box<[u8]>,
+    pub fcram: Store,
+    pub vram: Store,
+    pub dsp_ram: Store,
     /// AXI WRAM
-    pub axi_wram: Box<[u8]>,
+    pub axi_wram: Store,
+    /// what they're all in, recompiled code's view of memory shows pages of it
+    object: Object,
 
     /// a bit per FCRAM page, set when allocated
     allocated: Vec<bool>,
@@ -45,11 +76,21 @@ impl PhysicalMemory {
         let system_pages = system / PAGE_SIZE;
         let base_pages = base / PAGE_SIZE;
 
+        // FCRAM first, so its huge pages are the linear heap's too
+        let object = Object::new((total + VRAM_SIZE + DSP_RAM_SIZE + AXI_WRAM_SIZE) as usize);
+        let mut from = 0;
+        let mut store = |size: u32| {
+            // safe, they add up to the object
+            let store = Store { at: unsafe { object.as_ptr().add(from) }, len: size as usize };
+            from += size as usize;
+            store
+        };
         PhysicalMemory {
-            fcram: vec![0; total as usize].into_boxed_slice(),
-            vram: vec![0; VRAM_SIZE as usize].into_boxed_slice(),
-            dsp_ram: vec![0; DSP_RAM_SIZE as usize].into_boxed_slice(),
-            axi_wram: vec![0; AXI_WRAM_SIZE as usize].into_boxed_slice(),
+            fcram: store(total),
+            vram: store(VRAM_SIZE),
+            dsp_ram: store(DSP_RAM_SIZE),
+            axi_wram: store(AXI_WRAM_SIZE),
+            object,
             allocated: vec![false; pages],
             regions: [
                 (0, app_pages),
@@ -188,6 +229,11 @@ impl PhysicalMemory {
         })
     }
 
+    /// the object holding all of it
+    pub fn object(&self) -> &Object {
+        &self.object
+    }
+
     /// which pages are allocated and how the regions split them, for a saved state
     pub fn allocation(&self) -> (Vec<bool>, [(u32, u32); 3]) {
         (self.allocated.clone(), self.regions)
@@ -204,7 +250,7 @@ impl PhysicalMemory {
     }
 
     pub fn host_slice_mut(&mut self, paddr: u32, size: u32) -> Option<&mut [u8]> {
-        let (base, store): (u32, &mut Box<[u8]>) = match paddr {
+        let (base, store): (u32, &mut Store) = match paddr {
             p if (VRAM_PADDR..VRAM_PADDR + VRAM_SIZE).contains(&p) => (VRAM_PADDR, &mut self.vram),
             p if (DSP_RAM_PADDR..DSP_RAM_PADDR + DSP_RAM_SIZE).contains(&p) => {
                 (DSP_RAM_PADDR, &mut self.dsp_ram)

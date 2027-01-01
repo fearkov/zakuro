@@ -2403,7 +2403,7 @@ mod tests {
         let abi = if in_place { recomp_abi::ABI } else { recomp_abi::OLDEST_ABI };
         // safe bc it's a table that lives on, of code working on a context like 3dsrecomp's
         let linked = unsafe { recompiled::Linked::new(0, abi, entries.as_ptr().cast(), entries.len() as u32, std::ptr::null(), 0) };
-        system.recompiled = Some(recompiled::Library::linked(&linked).unwrap());
+        system.recompiled = Some(recompiled::Library::linked(&linked, &mut system.memory).unwrap());
         system
     }
 

@@ -1,12 +1,13 @@
 //! runs code 3dsrecomp turned into a lib ahead of time
-//! the lib's funcs work on a context holding the regs and reach memory thru the same page tables as the interpreter
+//! the lib's funcs work on a context holding the regs and reach memory thru a view of it (see recomp_abi::view)
+//! or the same page tables as the interpreter, whichever the lib was built for
 //! calling back here for anything else, whatever the lib has no code for stays w/ the interpreter
 
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
 
-use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND, NOTHING_HELD, TRAIL};
+use recomp_abi::{fpu, Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND, NOTHING_HELD, TRAIL};
 use zakuro_cpu::{Bus, Cpu, Exit};
 
 use crate::kernel::object::ObjectId;
@@ -236,9 +237,15 @@ unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
     unsafe { memory(ctx).write32(address, value) }
 }
 
+/// the code's reading where its view is shut, see Memory::let_code_read
+unsafe fn fault(ctx: *mut c_void, address: u32, once: bool) -> bool {
+    unsafe { memory(ctx as *mut Context).let_code_read(address, once) }
+}
+
 /// runs one instr the code left to the interpreter
 unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
     unsafe {
+        fpu::normal();
         let machine = machine(ctx);
         machine.library.fallbacks.set(machine.library.fallbacks.get() + 1);
         let ctx = &mut *ctx;
@@ -254,6 +261,7 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
             machine.pending = exit;
             ctx.exit = EXIT_UNWIND;
         }
+        machine.library.fpu_follows(ctx);
     }
 }
 
@@ -267,9 +275,23 @@ pub(crate) fn svcs_in_place() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ZAKURO_SVC_IN_PLACE").map_or(true, |value| value != "0"))
 }
 
+/// an svc the code made
+unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
+    unsafe {
+        fpu::normal();
+        run_svc(ctx, number);
+        machine(ctx).library.fpu_follows(&*ctx);
+    }
+}
+
 /// runs an svc the code made, the code goes on after it when the next step would just run it on (see System::svc_in_place)
 /// one that can't run in place stops the code for the step to run it
-unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
+///
+/// # Safety
+///
+/// same as machine, and nothing else may hold the system
+#[inline(always)]
+unsafe fn run_svc(ctx: *mut Context, number: u32) {
     unsafe {
         let machine = machine(ctx);
         let ctx = &mut *ctx;
@@ -428,22 +450,25 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 }
 
 impl Library {
-    /// a lib 3dsrecomp built
-    pub fn open(path: &Path) -> Result<Library, String> {
-        recomp_abi::Library::open(path).map(Library::new)
+    /// a lib 3dsrecomp built, to run on memory
+    pub fn open(path: &Path, memory: &mut Memory) -> Result<Library, String> {
+        recomp_abi::Library::open(path).and_then(|code| Library::new(code, memory))
     }
 
-    /// the code linked into the program
-    pub fn linked(linked: &Linked) -> Result<Library, String> {
-        recomp_abi::Library::linked(linked).map(Library::new)
+    /// the code linked into the program, to run on memory
+    pub fn linked(linked: &Linked, memory: &mut Memory) -> Result<Library, String> {
+        recomp_abi::Library::linked(linked).and_then(|code| Library::new(code, memory))
     }
 
-    fn new(mut code: recomp_abi::Library) -> Library {
+    fn new(mut code: recomp_abi::Library, memory: &mut Memory) -> Result<Library, String> {
+        if code.needs_view() && memory.view().is_none() {
+            return Err("this computer has no room for the view of memory it needs".into());
+        }
         // ZAKURO_NATIVES=0 runs the title's own code for the C lib funcs the lib does on the host
         if std::env::var("ZAKURO_NATIVES").is_ok_and(|value| value == "0") && code.set_natives(false) {
             log::info!("the library's natives are off, the title's own code runs for them");
         }
-        Library {
+        Ok(Library {
             code,
             fallbacks: Cell::new(0),
             in_place: Cell::new(0),
@@ -451,6 +476,21 @@ impl Library {
             wait_at: Cell::new(recomp_abi::NO_TICKS),
             release_at: Cell::new(recomp_abi::NO_TICKS),
             found: Library::nothing_found(),
+        })
+    }
+
+    /// where the code finds its view of memory and what it may store to right there, nulls when it takes none
+    fn view(&self, memory: &mut Memory) -> (*mut u8, *const u8) {
+        // there since the lib was opened
+        self.code.needs_view().then(|| memory.view()).flatten().unwrap_or((std::ptr::null_mut(), std::ptr::null()))
+    }
+
+    /// has the FPU round like the code wants it again, b4 a callback goes back to it
+    #[inline(always)]
+    fn fpu_follows(&self, ctx: &Context) {
+        if self.code.flushes() {
+            // safe bc it's the cpu's own, there as long as the system
+            fpu::follow(unsafe { *ctx.fpscr });
         }
     }
 
@@ -533,12 +573,13 @@ impl Library {
         let system: *mut System = system;
         let budget = budget.min(i32::MAX as u64) as i32;
         // safe bc everything the code reaches of the system comes from this one ptr, nothing else uses it till the run's over
-        let (cycles, read_pages, write_pages, vfp, fpscr) = unsafe {
+        let (cycles, read_pages, write_pages, (view, writable), vfp, fpscr) = unsafe {
             let (read_pages, write_pages) = (*system).memory.page_tables();
+            let view = self.view(&mut (*system).memory);
             // the code works on the VFP regs in place so the interpreter sees its changes w/o copying them around
             let vfp = &raw mut (*system).cpu.vfp.regs as *mut u32;
             let fpscr = &raw mut (*system).cpu.vfp.fpscr;
-            ((*system).cpu.cycles, read_pages, write_pages, vfp, fpscr)
+            ((*system).cpu.cycles, read_pages, write_pages, view, vfp, fpscr)
         };
         let mut ctx = Context {
             r: [0; 16],
@@ -576,6 +617,8 @@ impl Library {
             held_floor: NOTHING_HELD,
             done: 0,
             trail: [0; TRAIL],
+            view,
+            writable,
         };
         // safe, same as above
         store(unsafe { &(*system).cpu }, &mut ctx);
@@ -620,10 +663,9 @@ impl Library {
             };
             ctx.exit = 0;
             ctx.depth = 0;
-            ctx.stack_limit = recomp_abi::stack_limit();
             // safe bc the code came from the lib and ctx is set up how it expects, user pointing at machine
             // where it went is in the context, its return value is just for other code
-            unsafe { code(&mut ctx) };
+            unsafe { self.code.enter(code, &mut ctx, fault) };
             // safe, same as above, the code returned
             unsafe { machine.caught_up(&mut ctx) };
             if let Some(exit) = machine.pending.take() {
@@ -688,6 +730,8 @@ impl Core {
 /// plus the pages they really wrote w/ the bytes written, and what each byte held b4, to put back after
 pub(crate) struct Sandbox {
     table: Vec<*mut u8>,
+    /// same for code w/ a view, no page it may store to
+    writable: Vec<u8>,
     /// pages written since put_back, the first used ones, the rest kept for the next w/ no byte written
     touched: Vec<Touched>,
     used: usize,
@@ -721,6 +765,7 @@ impl Sandbox {
     pub(crate) fn new() -> Sandbox {
         Sandbox {
             table: vec![std::ptr::null_mut(); zakuro_common::memory_map::PAGE_TABLE_ENTRIES],
+            writable: vec![0; zakuro_common::memory_map::PAGE_TABLE_ENTRIES],
             touched: Vec::new(),
             used: 0,
             last: 0,
@@ -928,6 +973,11 @@ unsafe extern "C" fn side_write32(ctx: *mut Context, address: u32, value: u32) {
     unsafe { run(ctx).write(address, value, 4) }
 }
 
+/// fault, for a side turn
+unsafe fn side_fault(ctx: *mut c_void, address: u32, once: bool) -> bool {
+    unsafe { (*run(ctx as *mut Context).system).memory.let_code_read(address, once) }
+}
+
 /// memory as the interpreter reaches it for a side turn
 /// its own type so the interpreter the steps run stays as compiled, it gets inlined where it's called
 struct SideBus<'a>(&'a mut Memory);
@@ -961,6 +1011,7 @@ impl Bus for SideBus<'_> {
 /// an instr the code leaves to the interpreter, its writes noted to undo w/ the rest
 unsafe extern "C" fn side_interpret(ctx: *mut Context, address: u32, _opcode: u32) {
     unsafe {
+        fpu::normal();
         let run = run(ctx);
         let ctx = &mut *ctx;
         let system = &mut *run.system;
@@ -976,6 +1027,7 @@ unsafe extern "C" fn side_interpret(ctx: *mut Context, address: u32, _opcode: u3
             run.failed = true;
             ctx.exit = EXIT_UNWIND;
         }
+        run.library.fpu_follows(ctx);
     }
 }
 
@@ -1065,6 +1117,7 @@ impl Library {
         const BUDGET: i32 = 1 << 20;
         let faulted = unsafe { (*system).memory.faulted() };
         let (read_pages, _) = unsafe { (*system).memory.page_tables() };
+        let (view, _) = unsafe { self.view(&mut (*system).memory) };
         let mut svcs = Vec::with_capacity(period);
         svcs.push((core.r[15] | core.thumb() as u32, 0, 0x28));
         let mut run = Run {
@@ -1084,6 +1137,8 @@ impl Library {
             fpscr: core.fpscr,
         };
         let [n, z, c, v, q, thumb, ge, exclusive] = core.flags;
+        // safe bc the sandbox outlives the run
+        let (sandbox_table, writable) = unsafe { ((*run.sandbox).table.as_ptr(), (*run.sandbox).writable.as_ptr()) };
         let mut ctx = Context {
             r: core.r,
             n,
@@ -1101,7 +1156,7 @@ impl Library {
             exclusive_address: core.exclusive_address,
             tls: core.tls,
             read_pages,
-            write_pages: run.sandbox_table(),
+            write_pages: sandbox_table,
             vfp: run.vfp.as_mut_ptr(),
             fpscr: &raw mut run.fpscr,
             host: &SIDE,
@@ -1120,6 +1175,8 @@ impl Library {
             held_floor: NOTHING_HELD,
             done: 0,
             trail: [0; TRAIL],
+            view,
+            writable,
         };
         ctx.r[0] = tick as u32;
         ctx.r[1] = (tick >> 32) as u32;
@@ -1131,9 +1188,8 @@ impl Library {
             };
             ctx.exit = 0;
             ctx.depth = 0;
-            ctx.stack_limit = recomp_abi::stack_limit();
             // safe bc the code came from the lib and ctx is set up how it expects, user pointing at run
-            unsafe { code(&mut ctx) };
+            unsafe { self.code.enter(code, &mut ctx, side_fault) };
             if ctx.exit == EXIT_BUDGET {
                 break;
             }
@@ -1142,14 +1198,6 @@ impl Library {
         let clean = !run.failed && unsafe { (*system).memory.faulted() } == faulted;
         let (svcs, end) = (std::mem::take(&mut run.svcs), run.end.take());
         end.filter(|_| clean).map(|(cost, end)| Side { svcs, cost, end })
-    }
-}
-
-impl Run<'_> {
-    /// the write table the turn's code goes thru
-    fn sandbox_table(&self) -> *const *mut u8 {
-        // safe bc the sandbox outlives the run
-        unsafe { (*self.sandbox).table.as_ptr() }
     }
 }
 

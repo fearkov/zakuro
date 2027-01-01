@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod physical;
+mod shown;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,6 +11,7 @@ use zakuro_common::VAddr;
 use zakuro_cpu::Bus;
 
 pub use physical::{MemoryRegion, PhysicalBlock, PhysicalMemory};
+use shown::{Shown, Tables, LAST_PAGE};
 
 bitflags::bitflags! {
     /// page permissions as svcQueryMemory reports them
@@ -80,6 +82,10 @@ pub struct Memory {
     cpu_write_table: Vec<*mut u8>,
     /// the bytes of those, as guards
     write_guards: BTreeMap<VAddr, VAddr>,
+    /// both as recompiled code that takes a view sees them, once there's some
+    shown: Option<Box<Shown>>,
+    /// shut pages of it that opened for just one read (of what's next to the GPU's drawing) and how many times, since the last read guard
+    peeked: zakuro_common::hash::IntMap<u32, u32>,
     /// how the GPU's drawing comes down for such a read or write while the cpu runs
     gpu_sync: Option<GpuSync>,
 
@@ -149,6 +155,19 @@ pub struct MapState {
 /// a page reading or writing nothing
 const NO_PAGE: u32 = u32::MAX;
 
+/// a memory's page tables as the view follows them, w/ the view itself still free to change
+macro_rules! tables {
+    ($memory:ident) => {
+        Tables {
+            object: $memory.phys.object(),
+            read: &$memory.read_table,
+            write: &$memory.write_table,
+            cpu_read: &$memory.cpu_read_table,
+            cpu_write: &$memory.cpu_write_table,
+        }
+    };
+}
+
 impl Memory {
     /// the memory map as a saved state keeps it
     pub fn save_map(&self) -> MapState {
@@ -163,6 +182,16 @@ impl Memory {
 
     /// the memory map as a saved state had it, nothing the GPU drew held back from the cpu
     pub fn load_map(&mut self, state: MapState) -> Result<(), String> {
+        let loaded = self.load_tables(state);
+        self.peeked.clear();
+        if let Some(shown) = &mut self.shown {
+            shown.drop_zeros();
+        }
+        self.show(0..=LAST_PAGE);
+        loaded
+    }
+
+    fn load_tables(&mut self, state: MapState) -> Result<(), String> {
         if !self.phys.set_allocation(state.allocated, state.regions) {
             return Err("the console's memory is not the size the state has".into());
         }
@@ -205,6 +234,8 @@ impl Memory {
             guards: BTreeMap::new(),
             cpu_write_table: vec![std::ptr::null_mut(); PAGE_TABLE_ENTRIES],
             write_guards: BTreeMap::new(),
+            shown: None,
+            peeked: zakuro_common::hash::IntMap::default(),
             gpu_sync: None,
             mappings: BTreeMap::new(),
             faults: BTreeMap::new(),
@@ -225,7 +256,11 @@ impl Memory {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.watched.entry(page) {
                 entry.insert(watch);
                 for vaddr in aliases(&self.mappings, page) {
-                    self.cpu_write_table[(vaddr >> PAGE_BITS) as usize] = std::ptr::null_mut();
+                    let index = (vaddr >> PAGE_BITS) as usize;
+                    self.cpu_write_table[index] = std::ptr::null_mut();
+                    if let Some(shown) = &mut self.shown {
+                        shown.update_writable(tables!(self), index);
+                    }
                 }
             }
         }
@@ -248,6 +283,9 @@ impl Memory {
                     let index = (vaddr >> PAGE_BITS) as usize;
                     if !guarded_page(&self.write_guards, index) {
                         self.cpu_write_table[index] = self.write_table[index];
+                        if let Some(shown) = &mut self.shown {
+                            shown.update_writable(tables!(self), index);
+                        }
                     }
                 }
             }
@@ -387,6 +425,7 @@ impl Memory {
                 }
             }
         }
+        self.show_range(vaddr, size);
 
         self.mappings.insert(
             vaddr,
@@ -432,6 +471,7 @@ impl Memory {
             self.cpu_read_table[index] = std::ptr::null_mut();
             self.cpu_write_table[index] = std::ptr::null_mut();
         }
+        self.show_range(vaddr, size);
         // a mapping the range only partly covers keeps the rest at the pages behind it, so freeing them later frees the right ones
         let end = vaddr as u64 + size as u64;
         let touched: Vec<Mapping> = self
@@ -686,6 +726,8 @@ impl Memory {
     /// the rest of a page the range shares gets read the slow way while guarded, w/o asking
     pub fn guard_cpu_reads(&mut self, vaddr: VAddr, len: u32) {
         add_guard(&mut self.guards, &mut self.cpu_read_table, vaddr, len);
+        self.peeked.clear();
+        self.show_range(vaddr, len);
     }
 
     /// the host GPU drew over a range, guest memory only gets it when asked, so cpu writes there get it written back first
@@ -693,6 +735,7 @@ impl Memory {
     /// Tomodachi Life puts its objects there, the late writeback would have trashed them
     pub fn guard_cpu_writes(&mut self, vaddr: VAddr, len: u32) {
         add_guard(&mut self.write_guards, &mut self.cpu_write_table, vaddr, len);
+        self.show_range(vaddr, len);
     }
 
     /// how the cpu's reads of what the GPU drew come down from now on
@@ -733,12 +776,74 @@ impl Memory {
         let Some(sync) = self.gpu_sync else { return };
         for (from, to) in take_guards(&mut self.guards, addr, len) {
             // safe bc the system set it while it runs the cpu, the only thing reading thru this
-            unsafe { (sync.sync)(sync.gpu, sync.linear_base, self, from, to - from) };
+            recomp_abi::fpu::normally(|| unsafe { (sync.sync)(sync.gpu, sync.linear_base, self, from, to - from) });
             for index in (from >> PAGE_BITS) as usize..=((to - 1) >> PAGE_BITS) as usize {
                 if !guarded_page(&self.guards, index) {
                     self.cpu_read_table[index] = self.read_table[index];
                 }
             }
+            self.show_range(from, to - from);
+        }
+    }
+
+    /// recompiled code is reading a page shut in its view (or w/ nothing mapped there), at addr
+    /// after this it can, or just this once when that's the answer (once says if it may be), see recomp_abi::view::Fault
+    pub fn let_code_read(&mut self, addr: VAddr, once: bool) -> bool {
+        /// max bytes one of its reads takes, a vector reg's
+        const REACH: u32 = 32;
+        /// reads next to what the GPU drew that go w/o it, on each page, past them getting it costs less
+        const PEEKS: u32 = 64;
+        let index = (addr >> PAGE_BITS) as usize;
+        if self.read_table[index].is_null() {
+            self.note_fault(addr);
+            if let Some(shown) = &mut self.shown {
+                shown.fill(index);
+            }
+            return false;
+        }
+        self.unguard(addr, REACH.min(PAGE_SIZE - (addr & PAGE_MASK)));
+        if !self.cpu_read_table[index].is_null() {
+            return false;
+        }
+        // smth else on the page is still guarded
+        let peeks = self.peeked.entry(index as u32).or_insert(0);
+        if once && *peeks < PEEKS {
+            *peeks += 1;
+            return true;
+        }
+        self.unguard(addr & !PAGE_MASK, PAGE_SIZE);
+        if self.cpu_read_table[index].is_null() {
+            // no GPU to ask, memory as is
+            if let Some(shown) = &mut self.shown {
+                shown.force_open(index);
+            }
+        }
+        false
+    }
+
+    /// where recompiled code that takes a view finds memory, made the first time (see recomp_abi::Context's view and writable)
+    /// it stays put, none when this computer can't
+    pub fn view(&mut self) -> Option<(*mut u8, *const u8)> {
+        if self.shown.is_none() {
+            self.shown = Some(Box::new(Shown::new()?));
+            self.show(0..=LAST_PAGE);
+        }
+        self.shown.as_ref().map(|shown| shown.pointers())
+    }
+
+    /// has the view follow the page tables, which changed over some pages
+    #[inline]
+    fn show(&mut self, pages: std::ops::RangeInclusive<usize>) {
+        if let Some(shown) = &mut self.shown {
+            shown.update(tables!(self), pages);
+        }
+    }
+
+    /// same over some bytes
+    #[inline]
+    fn show_range(&mut self, vaddr: VAddr, len: u32) {
+        if len > 0 {
+            self.show((vaddr >> PAGE_BITS) as usize..=(vaddr.saturating_add(len - 1) >> PAGE_BITS) as usize);
         }
     }
 
@@ -765,12 +870,13 @@ impl Memory {
         let Some(sync) = self.gpu_sync else { return };
         for (from, to) in take_guards(&mut self.write_guards, addr, len) {
             // safe, same as in unguard
-            unsafe { (sync.sync_write)(sync.gpu, sync.linear_base, self, from, to - from) };
+            recomp_abi::fpu::normally(|| unsafe { (sync.sync_write)(sync.gpu, sync.linear_base, self, from, to - from) });
             for index in (from >> PAGE_BITS) as usize..=((to - 1) >> PAGE_BITS) as usize {
                 if !guarded_page(&self.write_guards, index) && !self.watched_page(index) {
                     self.cpu_write_table[index] = self.write_table[index];
                 }
             }
+            self.show_range(from, to - from);
         }
     }
 
@@ -1098,5 +1204,155 @@ mod tests {
             assert!(!memory.unchanged_physical(texture.0, texture.1, watch), "{what}");
             assert!(!memory.cpu_write_table[0x14001].is_null(), "{what}: the CPU writes the page fast again");
         }
+    }
+
+    /// recompiled code reading the words at some addrs thru its view, w/ its faults going where Zakuro has them
+    fn code_reads(memory: &mut Memory, addresses: &[u32]) -> Vec<u32> {
+        struct Reads<'a> {
+            memory: *mut Memory,
+            addresses: &'a [u32],
+            read: Vec<u32>,
+        }
+
+        unsafe extern "C" fn code(ctx: *mut recomp_abi::Context) -> u32 {
+            // safe bc user is the Reads below, and what the view has shut faults
+            unsafe {
+                let reads = &mut *((*ctx).user as *mut Reads);
+                for &address in reads.addresses {
+                    let word = ((*ctx).view.add(address as usize) as *const u32).read_unaligned();
+                    reads.read.push(std::hint::black_box(word));
+                }
+            }
+            0
+        }
+
+        unsafe fn fault(user: *mut std::ffi::c_void, address: u32, once: bool) -> bool {
+            // safe, same, the code's stopped at the read
+            unsafe { (*(*(user as *mut Reads)).memory).let_code_read(address, once) }
+        }
+
+        let (view, writable) = memory.view().unwrap();
+        let mut reads = Reads { memory, addresses, read: Vec::new() };
+        // safe bc zeros and nulls are fine, the code looks at view and user
+        let mut ctx: recomp_abi::Context = unsafe { std::mem::zeroed() };
+        let user = &raw mut reads as *mut std::ffi::c_void;
+        (ctx.view, ctx.writable, ctx.user) = (view, writable, user);
+        // safe, same as in code and fault
+        unsafe { recomp_abi::view::run(code, &mut ctx, view, fault, user) };
+        reads.read
+    }
+
+    /// recompiled code's reads thru its view get what the GPU drew, and don't bother it for what's next to that
+    #[test]
+    fn recompiled_code_reads_what_the_gpu_drew() {
+        if !recomp_abi::view::works() {
+            return;
+        }
+        let mut memory = Memory::new(false, 0x0400_0000);
+        let block = memory.phys.allocate(MemoryRegion::Application, 0x3000).unwrap();
+        memory.view().unwrap();
+        memory.map(0x1F00_0000, block.addr, 0x3000, Permission::RW, MemoryState::Private);
+        memory.write32(0x1F00_1FF0, 0x1234_5678);
+        memory.guard_cpu_reads(0x1F00_1000, 0x800);
+        // no GPU to ask yet
+        assert_eq!(code_reads(&mut memory, &[0x1F00_1000, 0x1F00_1FF0]), [0, 0x1234_5678]);
+        memory.guard_cpu_reads(0x1F00_1000, 0x800);
+
+        let mut drawn = Drawn { asked: 0 };
+        let gpu = &mut drawn as *mut Drawn as *mut ();
+        // safe bc drawn outlives the reads below, the only users
+        unsafe { memory.set_gpu_sync(GpuSync { gpu, linear_base: 0, sync: write_back, sync_write: write_back }) };
+        let once = cfg!(target_arch = "x86_64");
+        assert_eq!(code_reads(&mut memory, &[0x1F00_0000, 0x1F00_1FF0, 0x1F00_1FF0]), [0, 0x1234_5678, 0x1234_5678]);
+        assert_eq!(drawn.asked, if once { 0 } else { 1 });
+        memory.guard_cpu_reads(0x1F00_1000, 0x800);
+        drawn.asked = 0;
+        assert_eq!(code_reads(&mut memory, &[0x1F00_1010, 0x1F00_17FC, 0x1F00_1800]), [0xABAB_ABAB, 0xABAB_ABAB, 0]);
+        assert_eq!(drawn.asked, 1);
+        // into it from the page b4
+        memory.guard_cpu_reads(0x1F00_1000, 0x800);
+        assert_eq!(code_reads(&mut memory, &[0x1F00_0FFE]), [0xABAB_0000]);
+        assert_eq!(drawn.asked, 2);
+        // so many reads next to it that having it there is cheaper
+        memory.guard_cpu_reads(0x1F00_1000, 0x800);
+        assert_eq!(code_reads(&mut memory, &[0x1F00_1FF0; 200]), [0x1234_5678; 200]);
+        assert_eq!(drawn.asked, 3);
+        // nothing there reads zeros, like the interpreter has it, and it's no news the next time
+        let faulted = memory.faulted();
+        assert_eq!(code_reads(&mut memory, &[0x0000_0010, 0x0000_0014, 0x1F00_3000]), [0; 3]);
+        assert_eq!(memory.faulted(), faulted + 2);
+        memory.clear_gpu_sync();
+    }
+
+    /// whatever happens to the page tables, the view recompiled code gets has the same
+    #[test]
+    fn the_view_follows_the_page_tables() {
+        const PAGES: u32 = 24;
+        const PLACES: [u32; 3] = [0x0800_0000, 0x1400_0000, 0x1FF8_0000 - 8 * PAGE_SIZE];
+        if !recomp_abi::view::works() {
+            return;
+        }
+        let mut memory = Memory::new(false, 0x0400_0000);
+        let block = memory.phys.allocate(MemoryRegion::Application, PAGES * PAGE_SIZE).unwrap();
+        // smth's there b4 the view too
+        memory.map(PLACES[1], block.addr, PAGES * PAGE_SIZE, Permission::RW, MemoryState::Continuous);
+        let (view, writable) = memory.view().unwrap();
+        let mut drawn = Drawn { asked: 0 };
+        let gpu = &mut drawn as *mut Drawn as *mut ();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 32) as u32) % below
+        };
+        let mut saved = memory.save_map();
+        for step in 0..3000u32 {
+            // safe bc drawn outlives them all
+            unsafe { memory.set_gpu_sync(GpuSync { gpu, linear_base: 0, sync: write_back, sync_write: write_back }) };
+            let page = random(PAGES);
+            let size = (1 + random(PAGES - page)) * PAGE_SIZE;
+            let (offset, place) = (page * PAGE_SIZE, PLACES[random(3) as usize]);
+            let (at, len) = (place + offset + random(PAGE_SIZE), 1 + random(3 * PAGE_SIZE));
+            let len = len.min(place + PAGES * PAGE_SIZE - at);
+            let permission = [Permission::RW, Permission::RW, Permission::RX, Permission::READ][random(4) as usize];
+            match random(12) {
+                0 | 1 => memory.map(place + offset, block.addr + random(PAGES - size / PAGE_SIZE + 1) * PAGE_SIZE, size, permission, MemoryState::Private),
+                2 => memory.unmap(place + offset, size),
+                3 | 4 => memory.guard_cpu_reads(at, len),
+                5 => memory.guard_cpu_writes(at, len),
+                6 | 7 => _ = memory.watch_physical(block.addr + offset, size),
+                8 => memory.write32(at, step),
+                9 => _ = memory.read32(at),
+                10 => _ = memory.write_physical(block.addr + offset, &step.to_le_bytes()),
+                _ if step % 64 == 0 => {
+                    let now = memory.save_map();
+                    memory.load_map(std::mem::replace(&mut saved, now)).unwrap();
+                }
+                _ => _ = code_reads(&mut memory, &[at]),
+            }
+            if step % 16 == 0 {
+                let astray = memory.shown.as_ref().unwrap().astray(tables!(memory));
+                assert_eq!(astray, None, "after step {step}");
+            }
+            // what the code can read w/o asking is what's there, and a store that goes there right away lands in it
+            for page in (place >> PAGE_BITS)..(place >> PAGE_BITS) + PAGES {
+                let table = memory.cpu_read_table[page as usize];
+                if table.is_null() {
+                    continue;
+                }
+                // safe bc the page is open in the view and whole in the table
+                unsafe {
+                    let shown = view.add((page as usize) << PAGE_BITS);
+                    assert_eq!((shown as *const u64).read_volatile(), (table as *const u64).read_volatile(), "page {page:X} after step {step}");
+                    if *writable.add(page as usize) != 0 {
+                        (shown as *mut u32).add(3).write_volatile(step);
+                        assert_eq!((table as *const u32).add(3).read_volatile(), step);
+                    }
+                }
+            }
+        }
+        assert!(drawn.asked > 100);
+        memory.clear_gpu_sync();
     }
 }
