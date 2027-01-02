@@ -11,15 +11,25 @@ pub const REGION_EUROPE: u8 = 2;
 /// language codes
 pub const LANGUAGE_ENGLISH: u8 = 1;
 
-/// the region a title is for, from its product code's last letter (nintendo's destination), J japan, P europe, americas otherwise
+/// the region a title is for, from its product code's last letter (nintendo's destination), J japan, P europe, E americas, none for a region free title (A)
 /// a title w/o a code counts as US
 ///
 /// titles pick files by region thru cfg:u (NWTexture/USA_en_info.bin and co)
 /// so a european or japanese dump told it's US looks for files its RomFS doesn't have and dies w/ file not found
-pub fn region_for_product_code(product_code: &str) -> u8 {
+pub fn region_for_product_code(product_code: &str) -> Option<u8> {
     match product_code.trim_end_matches(['\0', ' ']).chars().last() {
-        Some('J') => REGION_JAPAN,
-        Some('P') => REGION_EUROPE,
+        Some('J') => Some(REGION_JAPAN),
+        Some('P') => Some(REGION_EUROPE),
+        Some('A') => None,
+        _ => Some(REGION_USA),
+    }
+}
+
+/// the region a region free title runs as, from the console's language, like a console in the region that speaks it
+pub fn region_for_language(language: u8) -> u8 {
+    match language {
+        0 => REGION_JAPAN,
+        2 | 3 | 4 | 5 | 8 | 9 | 10 => REGION_EUROPE,
         _ => REGION_USA,
     }
 }
@@ -152,11 +162,11 @@ mod tests {
     #[test]
     fn the_product_code_gives_the_region() {
         // destinations real dumps carry in their product code's last letter
-        assert_eq!(region_for_product_code("CTR-P-AG5P"), REGION_EUROPE);
-        assert_eq!(region_for_product_code("CTR-P-AREE"), REGION_USA);
-        assert_eq!(region_for_product_code("CTR-P-A66J"), REGION_JAPAN);
+        assert_eq!(region_for_product_code("CTR-P-AG5P"), Some(REGION_EUROPE));
+        assert_eq!(region_for_product_code("CTR-P-AREE"), Some(REGION_USA));
+        assert_eq!(region_for_product_code("CTR-P-A66J"), Some(REGION_JAPAN));
         // the trailing padding the header holds, and a title naming none
-        assert_eq!(region_for_product_code("CTR-P-AG5P\0\0\0\0\0"), REGION_EUROPE);
-        assert_eq!(region_for_product_code(""), REGION_USA);
+        assert_eq!(region_for_product_code("CTR-P-AG5P\0\0\0\0\0"), Some(REGION_EUROPE));
+        assert_eq!(region_for_product_code(""), Some(REGION_USA));
     }
 }
