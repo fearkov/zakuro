@@ -83,7 +83,9 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     }
 
     // the console's region follows the title's, so a european or japanese dump finds its localized files instead of the americas'
-    config.region = crate::services::cfg::region_for_product_code(&title.ncch.product_code);
+    // a region free title takes the region of the language the console speaks
+    config.region = crate::services::cfg::region_for_product_code(&title.ncch.product_code)
+        .unwrap_or_else(|| crate::services::cfg::region_for_language(config.language));
 
     let mut system = System::new(config);
     system.dlc = dlc;
