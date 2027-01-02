@@ -2410,7 +2410,6 @@ impl Hardware {
         self.surface_rows(memory, addr, size, kind, tiled, None)
     }
 
-    /// the surface for a guest buffer, matching guest memory over the rows of memory given, or all of them
     /// clears rows of memory of a surface to one pixel, on the GPU
     fn clear_rows(&mut self, index: usize, rows: (u32, u32), pixel: &[u8]) -> Result<(), String> {
         self.begin()?;
@@ -2486,6 +2485,7 @@ impl Hardware {
             .fold(height, u32::max)
     }
 
+    /// the surface for a guest buffer, matching guest memory over the rows of memory given, or all of them
     fn surface_rows<M: GpuMemory>(
         &mut self,
         memory: &mut M,
